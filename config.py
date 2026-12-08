@@ -21,6 +21,37 @@ OHLCV_LIMIT = RSI_PERIOD + 5
 # Flask settings
 PORT = int(os.getenv("PORT", 8080))
 
+
+def _parse_float_list(value: str, default):
+    try:
+        parts = [float(x.strip()) for x in value.split(",") if x.strip()]
+        return parts or default
+    except Exception:
+        return list(default)
+
+
+# Tiered / Adaptive Levels (percentages, relative to a reference/last-trade price)
+# Buy dip levels: when watching for a buy, alert/record buy when price drops by this % below reference.
+BUY_DIP_PCTS_DEFAULT = _parse_float_list(os.getenv("BUY_DIP_PCTS", "1.0,2.0"), [1.0, 2.0])
+# Sell tier levels: open-ended above 5% (customizable). Each tier is independent.
+SELL_TIER_PCTS_DEFAULT = _parse_float_list(
+    os.getenv("SELL_TIER_PCTS", "1.0,2.0,3.0,5.0,8.0,12.0,15.0,20.0"),
+    [1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 15.0, 20.0]
+)
+# After a sell whose profit >= PULLBACK_AFTER_PROFIT_PCT_DEFAULT, arm this dip % below the sell price for the next buy.
+POST_SELL_PULLBACK_PCT_DEFAULT = float(os.getenv("POST_SELL_PULLBACK_PCT", "1.0"))
+# Profit % threshold that activates adaptive pullback after a sell.
+PULLBACK_AFTER_PROFIT_PCT_DEFAULT = float(os.getenv("PULLBACK_AFTER_PROFIT_PCT", "5.0"))
+# Sharp drop threshold (%) from reference/peak context used for risk analysis.
+SHARP_DROP_PCT_DEFAULT = float(os.getenv("SHARP_DROP_PCT", "15.0"))
+# Per-tier cooldown (seconds) to avoid repeating the same tier alert. Defaults to global COOLDOWN_PERIOD.
+TIER_COOLDOWN_PERIOD = int(os.getenv("TIER_COOLDOWN_PERIOD", str(COOLDOWN_PERIOD)))
+
+# Pool comparison / safety settings
+MIN_LIQUIDITY_USD_DEFAULT = float(os.getenv("MIN_LIQUIDITY_USD", "500"))  # ignore very weak pools
+PRICE_IMPACT_REF_USD_DEFAULT = float(os.getenv("PRICE_IMPACT_REF_USD", "100"))  # reference trade size for impact estimate
+MAX_POOLS_TO_COMPARE = int(os.getenv("MAX_POOLS_TO_COMPARE", "8"))
+
 # Default tokens configuration
 DEFAULT_TOKENS = [
     {
