@@ -40,3 +40,9 @@ DEFAULT_TOKENS = [
 ]
 
 STORAGE_FILE = "tokens.json"
+
+# ✅ Warning if CHAT_ID is not set
+if not CHAT_ID:
+    logger = logging.getLogger(__name__)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    logger.warning("CHAT_ID is not configured - Telegram alerts will not be sent. Set CHAT_ID in your environment variables.")

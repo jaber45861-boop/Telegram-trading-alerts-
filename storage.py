@@ -9,7 +9,7 @@ def load_tokens() -> List[Dict[str, Any]]:
     if not os.path.exists(STORAGE_FILE):
         save_tokens(DEFAULT_TOKENS)
         return DEFAULT_TOKENS.copy()
-    
+
     try:
         with open(STORAGE_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -24,10 +24,12 @@ def load_tokens() -> List[Dict[str, Any]]:
 
 
 def save_tokens(tokens: List[Dict[str, Any]]) -> bool:
-    """Save monitored tokens to JSON file."""
+    """Save monitored tokens to JSON file using atomic write."""
     try:
-        with open(STORAGE_FILE, 'w', encoding='utf-8') as f:
+        tmp_path = STORAGE_FILE + ".tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(tokens, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, STORAGE_FILE)
         return True
     except IOError as e:
         print(f"Error saving tokens to {STORAGE_FILE}: {e}")
@@ -39,7 +41,7 @@ def load_state() -> Dict[str, Dict[str, Any]]:
     state_file = "state.json"
     if not os.path.exists(state_file):
         return {}
-    
+
     try:
         with open(state_file, 'r', encoding='utf-8') as f:
             return json.load(f)
@@ -49,11 +51,13 @@ def load_state() -> Dict[str, Dict[str, Any]]:
 
 
 def save_state(state: Dict[str, Dict[str, Any]]) -> bool:
-    """Save monitoring state to JSON file."""
+    """Save monitoring state to JSON file using atomic write."""
     state_file = "state.json"
     try:
-        with open(state_file, 'w', encoding='utf-8') as f:
+        tmp_path = state_file + ".tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, state_file)
         return True
     except IOError as e:
         print(f"Error saving state to {state_file}: {e}")
