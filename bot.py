@@ -27,6 +27,26 @@ bot = TeleBot(BOT_TOKEN, parse_mode='HTML')
 # Flask app for health checks
 app = Flask(__name__)
 
+# Reply keyboard markup - fixed at bottom of conversation
+MAIN_KEYBOARD = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=False)
+MAIN_KEYBOARD.add(
+    types.KeyboardButton("➕ إضافة عملة"),
+    types.KeyboardButton("📋 العملات والمستويات")
+)
+MAIN_KEYBOARD.add(
+    types.KeyboardButton("🎯 شراء / بيع"),
+    types.KeyboardButton("🔄 تصفير / مسح")
+)
+MAIN_KEYBOARD.add(
+    types.KeyboardButton("ℹ️ المساعدة")
+)
+
+
+
+
+# Flask app for health checks
+app = Flask(__name__)
+
 @app.route('/')
 def health_check():
     return "Bot is running!", 200
@@ -67,6 +87,10 @@ def get_top_pool_and_price(contract: str):
     url = f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}/pools?page=1"
     try:
         response = requests.get(url, timeout=10)
+        # Handle 404 specifically - token might not have indexed pools yet
+        if response.status_code == 404:
+            logger.warning(f"GeckoTerminal 404 error for contract {contract}: pools not indexed yet")
+            return None, None
         response.raise_for_status()
         data = response.json()
         pools = data.get("data", [])
@@ -81,6 +105,9 @@ def get_top_pool_and_price(contract: str):
         price = float(top_pool["attributes"]["base_token_price_usd"])
         
         return pool_address, price
+    except requests.exceptions.HTTPError as e:
+        logger.error(f"HTTP error fetching pool data for {contract}: {e}")
+        return None, None
     except Exception as e:
         logger.error(f"Error fetching pool data for {contract}: {e}")
         return None, None
@@ -238,6 +265,10 @@ def handle_start_help(message: types.Message):
     if not is_authorized(message):
         return
     
+    # Reset user conversation state when starting
+    chat_id = str(message.chat.id)
+    user_states[chat_id] = {"step": 0, "data": {}}
+
     tokens = load_tokens()
     msg = (
         f"🤖 <b>TON Trading Alerts Bot</b>\n\n"
@@ -254,7 +285,7 @@ def handle_start_help(message: types.Message):
         f"<b>مثال إضافة:</b>\n"
         f"<code>/add MYTOKEN EQ... 0.001 5.0</code>"
     )
-    bot.reply_to(message, msg)
+    bot.reply_to(message, msg, reply_markup=MAIN_KEYBOARD)
 
 
 @bot.message_handler(commands=['list'])
@@ -423,6 +454,269 @@ def handle_unknown(message: types.Message):
     if not is_authorized(message):
         return
     bot.reply_to(message, "❓ أمر غير معروف. استخدم /help لعرض الأوامر المتاحة.")
+
+
+def save_conversation_token(data: dict) -> None:
+    """Save token data to storage (tokens.json)."""
+    tokens = load_tokens()
+    # Check if already exists
+    name = data.get("name_or_contract", "").upper()
+    contract = ""
+    # Extract contract if it's EQ...
+    if name.startswith("EQ"):
+        contract = name
+        # Find by contract
+        for t in tokens:
+            if t["contract"] == name:
+                # Update existing
+                t["target_sell_price"] = data.get("target_price", 0)
+                t["trailing_drop_pct"] = 4.0  # default
+                t["rsi_overbought"] = 70.0  # default
+                save_tokens(tokens)
+                return
+    # Add new token
+    new_token = {
+        "name": name if not name.startswith("EQ") else data.get("name_or_contract", "UNKNOWN"),
+        "contract": contract,
+        "target_sell_price": data.get("target_price", 0),
+        "trailing_drop_pct": 4.0,
+        "rsi_overbought": 70.0
+    }
+    # Avoid duplicates
+    exists = any(t["name"].lower() == new_token["name"].lower() or t["contract"] == new_token["contract"] for t in tokens)
+    if not exists:
+        tokens.append(new_token)
+        save_tokens(tokens)
+
+
+@bot.message_handler(func=lambda message: True, content_types=['text'])
+def handle_conversation(message: types.Message):
+    """Handle conversation steps for adding a new token."""
+    chat_id = str(message.chat.id)
+    step = user_states.get(chat_id, {}).get("step", 0)
+
+    # If user is in an active conversation, handle based on step
+    if step > 0:
+        # Always allow "Back to menu" to reset
+        if message.text == "🔙 رجوع للقائمة":
+            user_states[chat_id] = {"step": 0, "data": {}}
+            bot.reply_to(message, "🔄 تم العودة للقائمة الرئيسية", reply_markup=MAIN_KEYBOARD)
+            return
+
+        # Step 1: Waiting for coin name or contract address
+        if step == 1:
+            # Save the coin name/contract
+            user_states[chat_id]["data"]["name_or_contract"] = message.text.strip()
+            user_states[chat_id]["step"] = 2
+            bot.reply_to(message, "📝 تم استلام الاسم/العقد. الآن أدخل السعر الهدف (Target Price):", reply_markup=MAIN_KEYBOARD)
+            return
+
+        # Step 2: Waiting for target price
+        if step == 2:
+            # Save the target price
+            try:
+                target_price = float(message.text.strip())
+                user_states[chat_id]["data"]["target_price"] = target_price
+                user_states[chat_id]["step"] = 3
+                # Ask for buy/sell type
+                markup = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=False)
+                markup.add(types.KeyboardButton("🟢 شراء (BUY)"), types.KeyboardButton("🔴 بيع (SELL)"))
+                markup.add(types.KeyboardButton("🔙 رجوع للقائمة"))
+                bot.reply_to(message, "✅ تم استلام السعر الهدف. اختر نوع العملية:", reply_markup=markup)
+            except ValueError:
+                bot.reply_to(message, "❌ السعر المدخل غير صالح. أدخل رقم للسعر الهدف:", reply_markup=MAIN_KEYBOARD)
+            return
+
+        # Step 3: Waiting for BUY/SELL choice
+        if step == 3:
+            choice = message.text.strip()
+            if "شراء" in choice or "BUY" in choice.upper():
+                user_states[chat_id]["data"]["type"] = "BUY"
+                save_conversation_token(user_states[chat_id]["data"])
+                # Show summary
+                data = user_states[chat_id]["data"]
+                summary = (f"📋 <b>ملخص الطلب:</b>\n\n"
+                           f"🪙 الاسم: {data.get('name_or_contract', '')}\n"
+                           f"💰 السعر: {data.get('target_price', '')}\n"
+                           f"🔄 العملية: {'شراء' if data.get('type') == 'BUY' else 'بيع'}\n"
+                           f"📊 الحالة: تم تسجيل الطلب")
+                bot.reply_to(message, summary, reply_markup=MAIN_KEYBOARD)
+                user_states[chat_id] = {"step": 0, "data": {}}
+            elif "بيع" in choice or "SELL" in choice.upper():
+                user_states[chat_id]["data"]["type"] = "SELL"
+                save_conversation_token(user_states[chat_id]["data"])
+                # Show summary
+                data = user_states[chat_id]["data"]
+                summary = (f"📋 <b>ملخص الطلب:</b>\n\n"
+                           f"🪙 الاسم: {data.get('name_or_contract', '')}\n"
+                           f"💰 السعر: {data.get('target_price', '')}\n"
+                           f"🔄 العملية: {'شراء' if data.get('type') == 'BUY' else 'بيع'}\n"
+                           f"📊 الحالة: تم تسجيل الطلب")
+                bot.reply_to(message, summary, reply_markup=MAIN_KEYBOARD)
+                user_states[chat_id] = {"step": 0, "data": {}}
+            else:
+                bot.reply_to(message, "❌ اختيار غير صالح. اختر 🟢 شراء (BUY) أو 🔴 بيع (SELL):", reply_markup=MAIN_KEYBOARD)
+            return
+
+    # If not in conversation, return to let other handlers process
+    return
+
+
+@bot.message_handler(func=lambda message: message.text == "➕ إضافة عملة")
+def handle_add_coin_start(message: types.Message):
+    """Step 1: Ask for coin name or contract address."""
+    chat_id = str(message.chat.id)
+    user_states[chat_id] = {"step": 1, "data": {}}
+    bot.reply_to(message, "📝 يرجى إرسال اسم العملة أو عنوان العقد:", reply_markup=types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=False).add(types.KeyboardButton("🔙 رجوع للقائمة")))
+
+
+@bot.message_handler(func=lambda message: message.text == "📋 العملات والمستويات")
+def handle_levels(message: types.Message):
+    """Show monitored tokens with current price, peak, and RSI."""
+    if not is_authorized(message):
+        return
+    tokens = load_tokens()
+    if not tokens:
+        bot.reply_to(message, "📭 لا توجد عملات مراقبة حالياً. استخدم ➕ إضافة عملة لإضافة واحدة.", reply_markup=MAIN_KEYBOARD)
+        return
+    msg_lines = ["📋 <b>قائمة العملات المراقبة:</b>\\n"]
+    for token in tokens:
+        name = token["name"]
+        contract = token["contract"]
+        target = token.get("target_sell_price", 0)
+        msg_lines.append(f"• <b>{name}</b> (contract: {contract[:10]}...)\n   Target: {target} USD")
+    full_msg = "\\n".join(msg_lines)
+    bot.reply_to(message, full_msg, reply_markup=MAIN_KEYBOARD)
+
+
+@bot.message_handler(func=lambda message: message.text == "🎯 شراء / بيع")
+def handle_buy_sell_info(message: types.Message):
+    """Show info about buy/sell functionality."""
+    if not is_authorized(message):
+        return
+    bot.reply_to(message, "🎯 <b>شراء / بيع:</b>\n\n"
+                          "يمكنك إضافة عملة وتحديد نوع العملية (شراء أو بيع).\n"
+                          "سيقوم البوت بمراقبة السعر ومؤشر RSI وإرسال تنبيهات وفقا للإعدادات.", reply_markup=MAIN_KEYBOARD)
+
+
+@bot.message_handler(func=lambda message: message.text == "🔄 تصفير / مسح")
+def handle_reset_levels(message: types.Message):
+    """Reset/clear monitoring data."""
+    if not is_authorized(message):
+        return
+    args = message.text.split() if len(message.text.split()) > 1 else []
+    if len(args) < 2:
+        bot.reply_to(message, "❌ <b>الاستخدام:</b> <code>/reset &lt;الاسم&gt;</code>\nأو اضغط ➕ إضافة عملة ثم اختر المسح.", reply_markup=MAIN_KEYBOARD)
+        return
+    name = args[1].upper()
+    tokens = load_tokens()
+    token_exists = any(t["name"].lower() == name.lower() for t in tokens)
+    if not token_exists:
+        bot.reply_to(message, f"❌ العملة <b>{name}</b> غير موجودة في قائمة المراقبة.", reply_markup=MAIN_KEYBOARD)
+        return
+    tokens = remove_token(tokens, name)
+    save_tokens(tokens)
+    with tokens_lock:
+        if name in monitoring_state:
+            del monitoring_state[name]
+            save_state(monitoring_state)
+    bot.reply_to(message, f"✅ تم مسح بيانات <b>{name}</b>.", reply_markup=MAIN_KEYBOARD)
+
+
+@bot.message_handler(func=lambda message: True)
+def handle_old_commands(message: types.Message):
+    """Handle old commands: /levels, /list, /add, /buy, /sell, /resetlevels"""
+    if not is_authorized(message):
+        return
+
+    text = message.text.strip()
+
+    # Reset user conversation state if they send a command while in conversation
+    chat_id = str(message.chat.id)
+    if chat_id in user_states and user_states[chat_id].get("step", 0) > 0:
+        user_states[chat_id] = {"step": 0, "data": {}}
+        bot.reply_to(message, "🔄 تم إعادة تعيين الحالة والعودة للقائمة الرئيسية", reply_markup=MAIN_KEYBOARD)
+
+    # Handle /list
+    if text == "/list":
+        tokens = load_tokens()
+        if not tokens:
+            bot.reply_to(message, "📭 لا توجد عملات مراقبة Currently.", reply_markup=MAIN_KEYBOARD)
+            return
+        msg_lines = ["📋 <b>قائمة العملات المراقبة:</b>\\n"]
+        for token in tokens:
+            name = token["name"]
+            contract = token["contract"]
+            target = token.get("target_sell_price", 0)
+            msg_lines.append(f"• <b>{name}</b> (contract: {contract[:10]}...)\n   Target: {target} USD")
+        full_msg = "\\n".join(msg_lines)
+        bot.reply_to(message, full_msg, reply_markup=MAIN_KEYBOARD)
+        return
+
+    # Handle /add - needs args
+    if text.startswith("/add "):
+        args = text.split()
+        if len(args) < 4:
+            bot.reply_to(message, "❌ <b>الاستخدام:</b> <code>/add &lt;اسم العملة&gt; &lt;عنوان العقد&gt; &lt;سعر الهدف&gt; [نسبة التراجع]</code>", reply_markup=MAIN_KEYBOARD)
+            return
+        name = args[1].upper()
+        contract = args[2].upper()
+        try:
+            target_price = float(args[3])
+        except ValueError:
+            bot.reply_to(message, "❌ <b>السعر الهدف يجب أن يكون رقماً.</b>", reply_markup=MAIN_KEYBOARD)
+            return
+        # Check if already exists
+        tokens = load_tokens()
+        exists = any(t["name"].lower() == name.lower() or t["contract"] == contract for t in tokens)
+        if exists:
+            bot.reply_to(message, f"❌ العملة <b>{name}</b> موجودة بالفعل في قائمة المراقبة.", reply_markup=MAIN_KEYBOARD)
+            return
+        # Add new token
+        new_token = {
+            "name": name,
+            "contract": contract,
+            "target_sell_price": target_price,
+            "trailing_drop_pct": 4.0,
+            "rsi_overbought": 70.0
+        }
+        tokens.append(new_token)
+        save_tokens(tokens)
+        bot.reply_to(message, f"✅ تم إضافة العملة <b>{name}</b> بنجاح مع سعر الهدف {target_price}.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    # Handle /buy - just show info for now
+    if text == "/buy" or text.startswith("/buy "):
+        bot.reply_to(message, "🟢 <b>شراء:</b> سيتم مراقبة التوكن والشراء عند الشروط المحددة.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    # Handle /sell - just show info for now
+    if text == "/sell" or text.startswith("/sell "):
+        bot.reply_to(message, "🔴 <b>بيع:</b> سيتم مراقبة السعر المستهدف والتراجع لإطلاق التنبيه.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    # Handle /resetlevels
+    if text == "/resetlevels" or text.startswith("/resetlevels "):
+        if text.startswith("/resetlevels "):
+            args = text.split()
+            name = args[1].upper()
+        else:
+            # Ask for name
+            bot.reply_to(message, "❌ <b>الاستخدام:</b> <code>/resetlevels &lt;اسم العملة&gt;</code>", reply_markup=MAIN_KEYBOARD)
+            return
+        tokens = load_tokens()
+        name = name.upper()
+        token_exists = any(t["name"].lower() == name.lower() for t in tokens)
+        if not token_exists:
+            bot.reply_to(message, f"❌ العملة <b>{name}</b> غير موجودة في قائمة المراقبة.", reply_markup=MAIN_KEYBOARD)
+            return
+        monitoring_state = reset_peak(monitoring_state, name)
+        save_state(monitoring_state)
+        bot.reply_to(message, f"✅ تم إعادة ضبط أعلى قمة لعملة <b>{name}</b>.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    # Default unknown message
+    bot.reply_to(message, "❓ أمر غير معروف. استخدم الأزرار أدناه أو أرسل /help.", reply_markup=MAIN_KEYBOARD)
 
 
 def run_flask():
