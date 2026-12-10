@@ -5,6 +5,7 @@ import threading
 import requests
 import logging
 import html  # ✅ Added for HTML escaping
+import re
 from flask import Flask
 from telebot import TeleBot, types
 
@@ -83,12 +84,31 @@ def health():
     return {"status": "ok", "monitored_tokens": len(load_tokens())}, 200
 
 
+def to_plain_text(text: str) -> str:
+    """Strip HTML tags and decode entities → readable plain text.
+
+    Used as the last-resort payload when Telegram rejects a message with
+    400 "can't parse entities": the message must still arrive, readable,
+    without any markup showing as literal tags.
+    """
+    return html.unescape(re.sub(r"<[^>]*>", "", text or ""))
+
+
+def is_entity_parse_error(exc) -> bool:
+    """True when an exception is Telegram's 400 'can't parse entities' (or any 400)."""
+    if getattr(exc, "error_code", None) == 400:
+        return True
+    text = str(exc)
+    return "can't parse entities" in text or ("400" in text and "Bad Request" in text)
+
+
 def send_telegram(msg: str, chat_id: str = None) -> bool:
     """Send a message via the Telegram Bot API (HTML parse mode).
 
     Keeps intentional HTML formatting (<b>, <code>, ...) intact. If Telegram
-    rejects the message because of malformed HTML (HTTP 400), it retries once
-    with the whole text escaped so the alert is still delivered.
+    rejects the message with 400 (can't parse entities / malformed HTML), it
+    retries once as PLAIN TEXT (no parse_mode at all, tags stripped) so the
+    alert is never lost and markup never shows literally.
     """
     target_chat = chat_id or CHAT_ID
     if not target_chat:
@@ -102,11 +122,14 @@ def send_telegram(msg: str, chat_id: str = None) -> bool:
         if response.status_code == 200:
             return True
         if response.status_code == 400:
-            # Most likely unbalanced HTML — fall back to fully escaped text.
-            logger.warning("sendMessage returned 400, retrying with escaped text: %s", response.text[:200])
-            payload["text"] = html.escape(msg)
-            retry = requests.post(url, json=payload, timeout=10)
-            return retry.status_code == 200
+            # Entity/HTML parse failure → resend as plain text (NO parse_mode).
+            logger.warning("sendMessage 400, retrying as plain text: %s", response.text[:200])
+            plain_payload = {"chat_id": target_chat, "text": to_plain_text(msg)}
+            retry = requests.post(url, json=plain_payload, timeout=10)
+            if retry.status_code == 200:
+                return True
+            logger.error("Telegram plain-text retry failed: HTTP %s %s", retry.status_code, retry.text[:200])
+            return False
         logger.error("Telegram Error: HTTP %s %s", response.status_code, response.text[:200])
         return False
     except Exception as e:
@@ -361,7 +384,7 @@ def build_tokens_overview_message() -> str:
     msg_lines = ["📋 <b>قائمة العملات المراقبة:</b>"]
     for t in tokens:
         name = t.get("name", "Unknown")
-        contract = t.get("contract", "")[:8]
+        contract = html.escape(str(t.get("contract", "")))
         liquidity = t.get("liquidity_usd", 0)
         rsi = t.get("rsi", "N/A")
         # ✅ Escape dynamic content for HTML safety
@@ -417,16 +440,16 @@ def _help_text() -> str:
         f"🧊 <b>فترة التهدئة:</b> {COOLDOWN_PERIOD // 60} دقائق\n\n"
         f"<b>الأوامر الأساسية:</b>\n"
         f"/list - عرض جميع العملات والمستويات\n"
-        f"/add <الاسم> <العقد> <السعر_الهدف> [نسبة_التراجع] - إضافة عملة\n"
-        f"/remove <الاسم> - حذف عملة\n"
-        f"/reset <الاسم> - إعادة ضبط أعلى قمة (تنبيه RSI/الهدف)\n"
+        f"/add [الاسم] [العقد] [السعر_الهدف] [نسبة_التراجع] - إضافة عملة\n"
+        f"/remove [الاسم] - حذف عملة\n"
+        f"/reset [الاسم] - إعادة ضبط أعلى قمة (تنبيه RSI/الهدف)\n"
         f"/help - عرض هذه الرسالة\n\n"
         f"<b>أوامر المستويات المتدرجة/التكيفية:</b>\n"
-        f"/setref <الاسم> [السعر] - تعيين سعر مرجعي وبدء مراقبة تراجع الشراء\n"
-        f"/buy <الاسم> [السعر] - تسجيل شراء وتفعيل شرائح بيع متدرجة\n"
-        f"/sell <الاسم> [السعر] - تسجيل بيع وتفعيل تراجع تكيفي\n"
-        f"/levels <الاسم> - عرض المستويات والحالة النشطة\n"
-        f"/resetlevels <الاسم> - مسح حالة المستويات/آخر صفقة\n\n"
+        f"/setref [الاسم] [السعر] - تعيين سعر مرجعي وبدء مراقبة تراجع الشراء\n"
+        f"/buy [الاسم] [السعر] - تسجيل شراء وتفعيل شرائح بيع متدرجة\n"
+        f"/sell [الاسم] [السعر] - تسجيل بيع وتفعيل تراجع تكيفي\n"
+        f"/levels [الاسم] - عرض المستويات والحالة النشطة\n"
+        f"/resetlevels [الاسم] - مسح حالة المستويات/آخر صفقة\n\n"
         f"<b>مثال:</b>\n"
         f"<code>/add MYTOKEN EQ... 0.001 5.0</code>\n"
         f"<code>/setref MYTOKEN 0.00100</code>"
@@ -440,9 +463,10 @@ def handle_start_help(message: types.Message):
 
     chat_id = str(message.chat.id)
     user_states[chat_id] = {"step": 0, "data": {}}
-    # NOTE: the help text contains intentional HTML (<b>, <code>) built from
-    # controlled content only — never blanket-escape it or the tags show as text.
-    bot.reply_to(message, _help_text(), reply_markup=MAIN_KEYBOARD)
+    # NOTE: help text contains intentional HTML (<b>, <code>) only — placeholders
+    # use [قوسين] so Telegram never sees a fake tag like <الاسم> (400 error).
+    # _reply handles any residual 400 by retrying as plain text.
+    _reply(message, _help_text(), MAIN_KEYBOARD)
 
 
 @bot.message_handler(func=lambda m: m.text == "🔙 رجوع للقائمة")
@@ -451,7 +475,7 @@ def handle_back_to_menu(message: types.Message):
         return
     chat_id = str(message.chat.id)
     user_states[chat_id] = {"step": 0, "data": {}}
-    bot.reply_to(message, "🏠 <b>القائمة الرئيسية:</b> اختر أمراً من الأزرار بالأسفل.", reply_markup=MAIN_KEYBOARD)
+    _reply(message, "🏠 <b>القائمة الرئيسية:</b> اختر أمراً من الأزرار بالأسفل.", MAIN_KEYBOARD)
 
 
 # ============ Commands & button flows (shared by polling & webhook modes) ============
@@ -475,15 +499,36 @@ _LEVEL_STATE_KEYS = (
 )
 
 
-def _reply(message: types.Message, text: str, keyboard=None) -> None:
-    """Reply safely — log instead of raising (webhook mode must not crash)."""
+def _reply(message: types.Message, text: str, keyboard=None) -> bool:
+    """Reply safely: HTML first, plain-text fallback on 400, never raises.
+
+    - Tries the message with the bot's HTML parse mode.
+    - If Telegram answers 400 (can't parse entities / unsupported tag), the
+      same message is retried as PLAIN TEXT (tags stripped, parse_mode
+      disabled via parse_mode='' which telebot omits from the payload), so
+      the handler never crashes and no reply is ever lost.
+    """
     try:
         if keyboard is not None:
             bot.reply_to(message, text, reply_markup=keyboard)
         else:
             bot.reply_to(message, text)
+        return True
     except Exception as e:
-        logger.error("Reply failed: %s", e)
+        if not is_entity_parse_error(e):
+            logger.error("Reply failed: %s", e)
+            return False
+        try:
+            plain = to_plain_text(text)
+            kwargs = {"parse_mode": ""}  # "" → telebot omits parse_mode → plain text
+            if keyboard is not None:
+                kwargs["reply_markup"] = keyboard
+            logger.warning("Reply HTML rejected (%s); retrying as plain text.", str(e)[:160])
+            bot.reply_to(message, plain, **kwargs)
+            return True
+        except Exception as e2:
+            logger.error("Plain-text reply failed: %s", e2)
+            return False
 
 
 @bot.message_handler(commands=['list'])
@@ -940,8 +985,8 @@ def build_market_context(token, state, pool_info) -> str:
     if change is not None:
         lines.append(f"📈 تغيّر 24س: {change:+.2f}%")
     dex_name = str(pool_info.get("dex_name") or "غير معروف")
-    pool_addr = str(pool_info.get("address") or "N/A")
-    lines.append(f"🏦 {html.escape(dex_name)} | حوض: <code>{pool_addr[:20]}</code>")
+    pool_addr = html.escape(str(pool_info.get("address") or "N/A")[:20])
+    lines.append(f"🏦 {html.escape(dex_name)} | حوض: <code>{pool_addr}</code>")
     peak = _safe_float(state.get("peak_price"))
     if peak > 0 and price:
         drop = (peak - price) / peak * 100.0
@@ -1181,7 +1226,7 @@ def _build_levels_message(name: str) -> str:
     lines = [f"📊 <b>المستويات - {html.escape(tname)}</b>"]
     contract = str(token.get("contract") or "")
     if contract:
-        lines.append(f"🔗 العقد: <code>{contract}</code>")
+        lines.append(f"🔗 العقد: <code>{html.escape(contract)}</code>")
     target = _safe_float(token.get("target_sell_price"))
     if target > 0:
         lines.append(f"🏁 السعر الهدف المحفوظ: <code>{target}</code>")
