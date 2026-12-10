@@ -19,7 +19,7 @@ from config import (
     TIER_COOLDOWN_PERIOD, SHARP_DROP_PCT_DEFAULT,
     MIN_LIQUIDITY_USD_DEFAULT, PRICE_IMPACT_REF_USD_DEFAULT, MAX_POOLS_TO_COMPARE
 )
-from storage import load_tokens, save_tokens, load_state, save_state, add_token, remove_token, reset_peak
+from storage import load_tokens, save_tokens, load_state, save_state, add_token, remove_token, reset_peak, STATE_FILE
 
 # Configure logging
 logging.basicConfig(
@@ -30,7 +30,75 @@ logger = logging.getLogger(__name__)
 
 # Initialize bot and per-user state
 bot = TeleBot(BOT_TOKEN, parse_mode='HTML')
-user_states = {}
+
+# Per-chat conversation state: {chat_id: {"step": ..., "data": ...}}.
+# Persisted to disk so a Hugging Face Space restart never loses an in-flight
+# flow (e.g. waiting for the contract right after "➕ إضافة عملة").
+_USER_STATES_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(STATE_FILE)) or ".", "user_states.json"
+)
+_user_states_lock = threading.Lock()
+
+
+def _persist_user_states() -> None:
+    """Best-effort save of user_states to disk (never raises)."""
+    try:
+        payload = {}
+        now = time.time()
+        for cid, st in user_states.items():
+            if isinstance(st, dict) and "step" in st:
+                entry = dict(st)
+                entry["_ts"] = now
+                payload[cid] = entry
+        tmp = _USER_STATES_FILE + ".tmp"
+        with _user_states_lock:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp, _USER_STATES_FILE)
+    except Exception as e:
+        logger.warning("Could not persist conversation state: %s", e)
+
+
+def _load_user_states() -> dict:
+    """Load persisted conversation state; entries expire after 24 hours."""
+    try:
+        with open(_USER_STATES_FILE, encoding="utf-8") as f:
+            raw = json.load(f) or {}
+        now = time.time()
+        clean = {}
+        for cid, st in raw.items():
+            if not isinstance(st, dict) or "step" not in st:
+                continue
+            try:
+                age = now - float(st.get("_ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= age <= 86400:
+                clean[str(cid)] = st
+        return clean
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.warning("Could not load conversation state: %s", e)
+        return {}
+
+
+class _UserStates(dict):
+    """dict that mirrors itself to disk on every mutation (auto-persist)."""
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        _persist_user_states()
+
+    def pop(self, key, *args):
+        result = super().pop(key, *args)
+        _persist_user_states()
+        return result
+
+
+user_states = _UserStates()
+for _cid, _st in _load_user_states().items():
+    dict.__setitem__(user_states, _cid, _st)  # fill without re-writing the file
 
 # Flask app for health checks
 app = Flask(__name__)
@@ -290,7 +358,16 @@ def start_monitoring():
 
 def is_authorized(message: types.Message) -> bool:
     """Check if the message is from the authorized chat."""
-    return str(message.chat.id) == str(CHAT_ID)
+    if str(message.chat.id) == str(CHAT_ID):
+        return True
+    # Never fail silently: an auth mismatch would otherwise look like "the
+    # bot is dead" (no reply, no traceback). This log pinpoints it instantly.
+    logger.warning(
+        "Message ignored — chat %s is not the authorized CHAT_ID (%r). "
+        "Set the CHAT_ID env var to this chat's id to enable the bot here.",
+        message.chat.id, CHAT_ID,
+    )
+    return False
 
 
 def _resolve_trade_price(token: dict, arg_price: str = None):
@@ -531,6 +608,29 @@ def _reply(message: types.Message, text: str, keyboard=None) -> bool:
             return False
 
 
+def _safe_handler(fn):
+    """Never let a handler crash vanish silently.
+
+    telebot passes handler exceptions to bot.exception_handler when one is
+    installed; app.py's handler logs them now, but the user would still get
+    no reply. This wrapper guarantees: full traceback in the logs AND a
+    visible Arabic error message instead of silence.
+    """
+    def wrapper(message):
+        try:
+            return fn(message)
+        except Exception as e:
+            chat_id = getattr(getattr(message, "chat", None), "id", "?")
+            logger.exception("Handler %s crashed (chat=%s): %s", fn.__name__, chat_id, e)
+            try:
+                _reply(message, "⚠️ حدث خطأ داخلي أثناء معالجة رسالتك — أعد المحاولة.")
+            except Exception:
+                logger.error("Could not even send the error reply for %s", fn.__name__)
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
 @bot.message_handler(commands=['list'])
 def handle_list(message: types.Message):
     if not is_authorized(message):
@@ -722,10 +822,13 @@ def handle_resetlevels(message: types.Message):
 # --- Reply-keyboard buttons ---
 
 @bot.message_handler(func=lambda m: m.text == BTN_ADD)
+@_safe_handler
 def handle_btn_add(message: types.Message):
     if not is_authorized(message):
         return
-    user_states[str(message.chat.id)] = {"step": "add_contract", "data": {}}
+    chat_id = str(message.chat.id)
+    user_states[chat_id] = {"step": "add_contract", "data": {}}
+    logger.info("Add-token flow: state set (chat=%s step=add_contract) — waiting for contract.", chat_id)
     _reply(message, "📎 أرسل <b>عقد التوكن</b> (Contract address) للعملة التي تريد مراقبتها:", BACK_KEYBOARD)
 
 
@@ -1302,11 +1405,47 @@ def get_top_pool_and_price(contract: str):
     return info.get("address"), price
 
 
+# ============ Contract validation (add-token flow) ============
+_TON_RAW_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")     # raw hex address
+_TON_USER_RE = re.compile(r"^[A-Za-z0-9_-]{48}$")      # user-friendly EQ/UQ/... base64url
+
+
+def _is_valid_ton_address(text: str) -> bool:
+    """Accept raw hex (0x + 64 hex chars) or user-friendly base64url (48 chars)."""
+    if not text or len(text) > 200:
+        return False
+    return bool(_TON_RAW_RE.match(text) or _TON_USER_RE.match(text))
+
+
+def _fetch_token_preview(contract: str):
+    """Live API check of the contract against GeckoTerminal.
+
+    Returns (ok, error_message_arabic, symbol). NEVER raises — network and
+    API failures become a clear user-facing message instead of silence.
+    """
+    try:
+        resp = requests.get(
+            f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}",
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            attrs = ((resp.json() or {}).get("data") or {}).get("attributes") or {}
+            symbol = str(attrs.get("symbol") or attrs.get("name") or "").strip()
+            return True, "", symbol
+        if resp.status_code == 404:
+            return False, "❌ العقد غير موجود على شبكة TON أو لا توجد له بيانات في المصدر بعد.", ""
+        return False, f"❌ تعذر التحقق من العقد (رمز الخدمة {resp.status_code}) — أعد المحاولة لاحقاً.", ""
+    except Exception as e:
+        logger.error("Contract API request failed for %s: %s", contract, e)
+        return False, "❌ تعذر جلب بيانات العقد من API — تحقق من الاتصال وأعد إرسال العقد.", ""
+
+
 # ============ Free-text / conversation router (registered LAST) ============
 # telebot runs the FIRST matching handler only, so everything registered above
 # keeps priority; this router only sees free text and unknown commands.
 
 @bot.message_handler(func=lambda m: True, content_types=['text'])
+@_safe_handler
 def handle_free_text(message: types.Message):
     if not is_authorized(message):
         return
@@ -1315,17 +1454,37 @@ def handle_free_text(message: types.Message):
     state = user_states.get(chat_id) or {}
     step = state.get("step")
     data = state.get("data") or {}
+    logger.debug("Free-text router: chat=%s step=%r text=%.60r", chat_id, step, text)
 
     # ---- Conversation: add token (contract → name → price → side) ----
     if step == "add_contract":
-        if not text or len(text) > 200:
-            _reply(message, "❌ العقد غير صالح — أعد الإرسال أو اضغط 🔙 رجوع للقائمة.", BACK_KEYBOARD)
+        logger.info("Contract handler entered: chat=%s step=add_contract text=%.80r", chat_id, text)
+        if not _is_valid_ton_address(text):
+            logger.warning("Contract rejected (bad format): chat=%s text=%.80r", chat_id, text)
+            _reply(
+                message,
+                "❌ <b>عنوان العقد غير صالح</b> — أرسل عنوان TON صحيح:\n"
+                "• صيغة المستخدم: <code>EQ…</code> (48 رمزاً) أو\n"
+                "• الصيغة الخام: <code>0x</code> + 64 خانة.\n"
+                "أعد الإرسال أو اضغط 🔙 رجوع للقائمة.",
+                BACK_KEYBOARD,
+            )
             return
+        ok, err, symbol = _fetch_token_preview(text)
+        if not ok:
+            logger.error("Contract API check failed: chat=%s contract=%s → %s", chat_id, text, err)
+            _reply(message, err + "\n\nأعد إرسال العقد بعد التأكد، أو اضغط 🔙 رجوع للقائمة.", BACK_KEYBOARD)
+            return
+        logger.info("Contract accepted: chat=%s contract=%s symbol=%s", chat_id, text, symbol or "?")
         data["contract"] = text
         state["data"] = data
         state["step"] = "add_name"
         user_states[chat_id] = state
-        _reply(message, "🏷️ أرسل <b>اسم العملة</b> (مثال: VICX):", BACK_KEYBOARD)
+        if symbol:
+            hint = f"🏷️ أرسل <b>اسم العملة</b> (المقترح: <code>{html.escape(symbol)}</code>):"
+        else:
+            hint = "🏷️ أرسل <b>اسم العملة</b> (مثال: VICX):"
+        _reply(message, hint, BACK_KEYBOARD)
         return
 
     if step == "add_name":
