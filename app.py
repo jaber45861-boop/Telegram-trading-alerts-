@@ -107,6 +107,16 @@ class ConflictCooldownHandler:
 
     def handle(self, exception) -> bool:
         if not _is_conflict_409(exception):
+            # telebot routes EVERY handler/polling exception through this
+            # callback when one is installed, and ignores the return value
+            # (no default logger.error either). Without this line a non-409
+            # error inside any message handler would vanish completely:
+            # no traceback in the logs AND no reply to the user.
+            logger.error(
+                "Telegram exception (non-409) received by exception_handler: %r",
+                exception,
+                exc_info=True,
+            )
             return False
         description = str(getattr(exception, "description", "") or exception)[:200]
         logger.warning(

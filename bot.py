@@ -5,6 +5,7 @@ import threading
 import requests
 import logging
 import html  # ✅ Added for HTML escaping
+import re
 from flask import Flask
 from telebot import TeleBot, types
 
@@ -18,7 +19,7 @@ from config import (
     TIER_COOLDOWN_PERIOD, SHARP_DROP_PCT_DEFAULT,
     MIN_LIQUIDITY_USD_DEFAULT, PRICE_IMPACT_REF_USD_DEFAULT, MAX_POOLS_TO_COMPARE
 )
-from storage import load_tokens, save_tokens, load_state, save_state, add_token, remove_token, reset_peak
+from storage import load_tokens, save_tokens, load_state, save_state, add_token, remove_token, reset_peak, STATE_FILE
 
 # Configure logging
 logging.basicConfig(
@@ -29,7 +30,75 @@ logger = logging.getLogger(__name__)
 
 # Initialize bot and per-user state
 bot = TeleBot(BOT_TOKEN, parse_mode='HTML')
-user_states = {}
+
+# Per-chat conversation state: {chat_id: {"step": ..., "data": ...}}.
+# Persisted to disk so a Hugging Face Space restart never loses an in-flight
+# flow (e.g. waiting for the contract right after "➕ إضافة عملة").
+_USER_STATES_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(STATE_FILE)) or ".", "user_states.json"
+)
+_user_states_lock = threading.Lock()
+
+
+def _persist_user_states() -> None:
+    """Best-effort save of user_states to disk (never raises)."""
+    try:
+        payload = {}
+        now = time.time()
+        for cid, st in user_states.items():
+            if isinstance(st, dict) and "step" in st:
+                entry = dict(st)
+                entry["_ts"] = now
+                payload[cid] = entry
+        tmp = _USER_STATES_FILE + ".tmp"
+        with _user_states_lock:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp, _USER_STATES_FILE)
+    except Exception as e:
+        logger.warning("Could not persist conversation state: %s", e)
+
+
+def _load_user_states() -> dict:
+    """Load persisted conversation state; entries expire after 24 hours."""
+    try:
+        with open(_USER_STATES_FILE, encoding="utf-8") as f:
+            raw = json.load(f) or {}
+        now = time.time()
+        clean = {}
+        for cid, st in raw.items():
+            if not isinstance(st, dict) or "step" not in st:
+                continue
+            try:
+                age = now - float(st.get("_ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= age <= 86400:
+                clean[str(cid)] = st
+        return clean
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.warning("Could not load conversation state: %s", e)
+        return {}
+
+
+class _UserStates(dict):
+    """dict that mirrors itself to disk on every mutation (auto-persist)."""
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        _persist_user_states()
+
+    def pop(self, key, *args):
+        result = super().pop(key, *args)
+        _persist_user_states()
+        return result
+
+
+user_states = _UserStates()
+for _cid, _st in _load_user_states().items():
+    dict.__setitem__(user_states, _cid, _st)  # fill without re-writing the file
 
 # Flask app for health checks
 app = Flask(__name__)
@@ -83,12 +152,31 @@ def health():
     return {"status": "ok", "monitored_tokens": len(load_tokens())}, 200
 
 
+def to_plain_text(text: str) -> str:
+    """Strip HTML tags and decode entities → readable plain text.
+
+    Used as the last-resort payload when Telegram rejects a message with
+    400 "can't parse entities": the message must still arrive, readable,
+    without any markup showing as literal tags.
+    """
+    return html.unescape(re.sub(r"<[^>]*>", "", text or ""))
+
+
+def is_entity_parse_error(exc) -> bool:
+    """True when an exception is Telegram's 400 'can't parse entities' (or any 400)."""
+    if getattr(exc, "error_code", None) == 400:
+        return True
+    text = str(exc)
+    return "can't parse entities" in text or ("400" in text and "Bad Request" in text)
+
+
 def send_telegram(msg: str, chat_id: str = None) -> bool:
     """Send a message via the Telegram Bot API (HTML parse mode).
 
     Keeps intentional HTML formatting (<b>, <code>, ...) intact. If Telegram
-    rejects the message because of malformed HTML (HTTP 400), it retries once
-    with the whole text escaped so the alert is still delivered.
+    rejects the message with 400 (can't parse entities / malformed HTML), it
+    retries once as PLAIN TEXT (no parse_mode at all, tags stripped) so the
+    alert is never lost and markup never shows literally.
     """
     target_chat = chat_id or CHAT_ID
     if not target_chat:
@@ -102,11 +190,14 @@ def send_telegram(msg: str, chat_id: str = None) -> bool:
         if response.status_code == 200:
             return True
         if response.status_code == 400:
-            # Most likely unbalanced HTML — fall back to fully escaped text.
-            logger.warning("sendMessage returned 400, retrying with escaped text: %s", response.text[:200])
-            payload["text"] = html.escape(msg)
-            retry = requests.post(url, json=payload, timeout=10)
-            return retry.status_code == 200
+            # Entity/HTML parse failure → resend as plain text (NO parse_mode).
+            logger.warning("sendMessage 400, retrying as plain text: %s", response.text[:200])
+            plain_payload = {"chat_id": target_chat, "text": to_plain_text(msg)}
+            retry = requests.post(url, json=plain_payload, timeout=10)
+            if retry.status_code == 200:
+                return True
+            logger.error("Telegram plain-text retry failed: HTTP %s %s", retry.status_code, retry.text[:200])
+            return False
         logger.error("Telegram Error: HTTP %s %s", response.status_code, response.text[:200])
         return False
     except Exception as e:
@@ -267,7 +358,16 @@ def start_monitoring():
 
 def is_authorized(message: types.Message) -> bool:
     """Check if the message is from the authorized chat."""
-    return str(message.chat.id) == str(CHAT_ID)
+    if str(message.chat.id) == str(CHAT_ID):
+        return True
+    # Never fail silently: an auth mismatch would otherwise look like "the
+    # bot is dead" (no reply, no traceback). This log pinpoints it instantly.
+    logger.warning(
+        "Message ignored — chat %s is not the authorized CHAT_ID (%r). "
+        "Set the CHAT_ID env var to this chat's id to enable the bot here.",
+        message.chat.id, CHAT_ID,
+    )
+    return False
 
 
 def _resolve_trade_price(token: dict, arg_price: str = None):
@@ -280,10 +380,15 @@ def _resolve_trade_price(token: dict, arg_price: str = None):
             return p, "يدوي"
         except ValueError:
             return None, "❌ السعر يجب أن يكون رقماً صحيحاً"
-    # ✅ Safe GeckoTerminal price fetch with fallback
+    # ✅ Safe GeckoTerminal price fetch (TonAPI fallback inside) with logging
     pool_addr, price = get_top_pool_and_price(token["contract"])
     if not price:
-        return None, "❌ تعذر جلب السعر الحالي من GeckoTerminal."
+        logger.warning(
+            "Trade price unavailable for %s (contract=%s, pool=%s) — see the "
+            "preceding _safe_get_pool_info warning for HTTP statuses/reason.",
+            token.get("name"), token.get("contract"), pool_addr,
+        )
+        return None, "❌ تعذر جلب السعر الحالي من GeckoTerminal/TonAPI — تحقق من العقد وأعد المحاولة."
     return price, "سعر السوق الحالي"
 
 
@@ -361,7 +466,7 @@ def build_tokens_overview_message() -> str:
     msg_lines = ["📋 <b>قائمة العملات المراقبة:</b>"]
     for t in tokens:
         name = t.get("name", "Unknown")
-        contract = t.get("contract", "")[:8]
+        contract = html.escape(str(t.get("contract", "")))
         liquidity = t.get("liquidity_usd", 0)
         rsi = t.get("rsi", "N/A")
         # ✅ Escape dynamic content for HTML safety
@@ -417,16 +522,16 @@ def _help_text() -> str:
         f"🧊 <b>فترة التهدئة:</b> {COOLDOWN_PERIOD // 60} دقائق\n\n"
         f"<b>الأوامر الأساسية:</b>\n"
         f"/list - عرض جميع العملات والمستويات\n"
-        f"/add <الاسم> <العقد> <السعر_الهدف> [نسبة_التراجع] - إضافة عملة\n"
-        f"/remove <الاسم> - حذف عملة\n"
-        f"/reset <الاسم> - إعادة ضبط أعلى قمة (تنبيه RSI/الهدف)\n"
+        f"/add [الاسم] [العقد] [السعر_الهدف] [نسبة_التراجع] - إضافة عملة\n"
+        f"/remove [الاسم] - حذف عملة\n"
+        f"/reset [الاسم] - إعادة ضبط أعلى قمة (تنبيه RSI/الهدف)\n"
         f"/help - عرض هذه الرسالة\n\n"
         f"<b>أوامر المستويات المتدرجة/التكيفية:</b>\n"
-        f"/setref <الاسم> [السعر] - تعيين سعر مرجعي وبدء مراقبة تراجع الشراء\n"
-        f"/buy <الاسم> [السعر] - تسجيل شراء وتفعيل شرائح بيع متدرجة\n"
-        f"/sell <الاسم> [السعر] - تسجيل بيع وتفعيل تراجع تكيفي\n"
-        f"/levels <الاسم> - عرض المستويات والحالة النشطة\n"
-        f"/resetlevels <الاسم> - مسح حالة المستويات/آخر صفقة\n\n"
+        f"/setref [الاسم] [السعر] - تعيين سعر مرجعي وبدء مراقبة تراجع الشراء\n"
+        f"/buy [الاسم] [السعر] - تسجيل شراء وتفعيل شرائح بيع متدرجة\n"
+        f"/sell [الاسم] [السعر] - تسجيل بيع وتفعيل تراجع تكيفي\n"
+        f"/levels [الاسم] - عرض المستويات والحالة النشطة\n"
+        f"/resetlevels [الاسم] - مسح حالة المستويات/آخر صفقة\n\n"
         f"<b>مثال:</b>\n"
         f"<code>/add MYTOKEN EQ... 0.001 5.0</code>\n"
         f"<code>/setref MYTOKEN 0.00100</code>"
@@ -440,9 +545,10 @@ def handle_start_help(message: types.Message):
 
     chat_id = str(message.chat.id)
     user_states[chat_id] = {"step": 0, "data": {}}
-    # NOTE: the help text contains intentional HTML (<b>, <code>) built from
-    # controlled content only — never blanket-escape it or the tags show as text.
-    bot.reply_to(message, _help_text(), reply_markup=MAIN_KEYBOARD)
+    # NOTE: help text contains intentional HTML (<b>, <code>) only — placeholders
+    # use [قوسين] so Telegram never sees a fake tag like <الاسم> (400 error).
+    # _reply handles any residual 400 by retrying as plain text.
+    _reply(message, _help_text(), MAIN_KEYBOARD)
 
 
 @bot.message_handler(func=lambda m: m.text == "🔙 رجوع للقائمة")
@@ -451,7 +557,7 @@ def handle_back_to_menu(message: types.Message):
         return
     chat_id = str(message.chat.id)
     user_states[chat_id] = {"step": 0, "data": {}}
-    bot.reply_to(message, "🏠 <b>القائمة الرئيسية:</b> اختر أمراً من الأزرار بالأسفل.", reply_markup=MAIN_KEYBOARD)
+    _reply(message, "🏠 <b>القائمة الرئيسية:</b> اختر أمراً من الأزرار بالأسفل.", MAIN_KEYBOARD)
 
 
 # ============ Commands & button flows (shared by polling & webhook modes) ============
@@ -475,15 +581,59 @@ _LEVEL_STATE_KEYS = (
 )
 
 
-def _reply(message: types.Message, text: str, keyboard=None) -> None:
-    """Reply safely — log instead of raising (webhook mode must not crash)."""
+def _reply(message: types.Message, text: str, keyboard=None) -> bool:
+    """Reply safely: HTML first, plain-text fallback on 400, never raises.
+
+    - Tries the message with the bot's HTML parse mode.
+    - If Telegram answers 400 (can't parse entities / unsupported tag), the
+      same message is retried as PLAIN TEXT (tags stripped, parse_mode
+      disabled via parse_mode='' which telebot omits from the payload), so
+      the handler never crashes and no reply is ever lost.
+    """
     try:
         if keyboard is not None:
             bot.reply_to(message, text, reply_markup=keyboard)
         else:
             bot.reply_to(message, text)
+        return True
     except Exception as e:
-        logger.error("Reply failed: %s", e)
+        if not is_entity_parse_error(e):
+            logger.error("Reply failed: %s", e)
+            return False
+        try:
+            plain = to_plain_text(text)
+            kwargs = {"parse_mode": ""}  # "" → telebot omits parse_mode → plain text
+            if keyboard is not None:
+                kwargs["reply_markup"] = keyboard
+            logger.warning("Reply HTML rejected (%s); retrying as plain text.", str(e)[:160])
+            bot.reply_to(message, plain, **kwargs)
+            return True
+        except Exception as e2:
+            logger.error("Plain-text reply failed: %s", e2)
+            return False
+
+
+def _safe_handler(fn):
+    """Never let a handler crash vanish silently.
+
+    telebot passes handler exceptions to bot.exception_handler when one is
+    installed; app.py's handler logs them now, but the user would still get
+    no reply. This wrapper guarantees: full traceback in the logs AND a
+    visible Arabic error message instead of silence.
+    """
+    def wrapper(message):
+        try:
+            return fn(message)
+        except Exception as e:
+            chat_id = getattr(getattr(message, "chat", None), "id", "?")
+            logger.exception("Handler %s crashed (chat=%s): %s", fn.__name__, chat_id, e)
+            try:
+                _reply(message, "⚠️ حدث خطأ داخلي أثناء معالجة رسالتك — أعد المحاولة.")
+            except Exception:
+                logger.error("Could not even send the error reply for %s", fn.__name__)
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
 
 
 @bot.message_handler(commands=['list'])
@@ -677,10 +827,13 @@ def handle_resetlevels(message: types.Message):
 # --- Reply-keyboard buttons ---
 
 @bot.message_handler(func=lambda m: m.text == BTN_ADD)
+@_safe_handler
 def handle_btn_add(message: types.Message):
     if not is_authorized(message):
         return
-    user_states[str(message.chat.id)] = {"step": "add_contract", "data": {}}
+    chat_id = str(message.chat.id)
+    user_states[chat_id] = {"step": "add_contract", "data": {}}
+    logger.info("Add-token flow: state set (chat=%s step=add_contract) — waiting for contract.", chat_id)
     _reply(message, "📎 أرسل <b>عقد التوكن</b> (Contract address) للعملة التي تريد مراقبتها:", BACK_KEYBOARD)
 
 
@@ -750,16 +903,222 @@ def format_price(price) -> str:
 TONAPI_BASE_URL = os.getenv("TONAPI_BASE_URL", "https://tonapi.io/v2")
 
 
+def _token_id_matches(rel_id: str, contract: str) -> bool:
+    """True when a GeckoTerminal relationship id refers to our token.
+
+    Relationship ids look like 'ton_EQ…' / 'ton_0:hex' (network-prefixed) but
+    may also be the bare address — match both forms.
+    """
+    if not rel_id or not contract:
+        return False
+    if rel_id == contract or rel_id.endswith(contract):
+        return True
+    tail = rel_id.split("_", 1)[-1]
+    return tail.lower() == contract.lower()
+
+
+def _extract_usd_price(data, depth: int = 0):
+    """Pull a positive USD price out of any known TonAPI payload shape.
+
+    Handles (recursively, max depth 3): plain numbers/strings,
+    {"usd": …} / {"USD": …} / {"price_usd": …}, {"price": {...}},
+    {"prices": {"USD": …}} (the real /v2/rates entry shape), and
+    JSON:API-ish {"data": {"attributes": …}} wraps. Returns float>0 or None.
+    """
+    if depth > 3 or data is None:
+        return None
+    if isinstance(data, (int, float, str)):
+        p = _safe_float(data, None)
+        return p if p and p > 0 else None
+    if not isinstance(data, dict):
+        return None
+    for key in ("usd", "USD", "price_usd", "priceUSD"):
+        p = _safe_float(data.get(key), None)
+        if p and p > 0:
+            return p
+    for key in ("price", "prices", "data", "attributes", "jetton"):
+        if key not in data:
+            continue
+        inner = data.get(key)
+        if isinstance(inner, (dict, list)):
+            if isinstance(inner, list):
+                continue
+            p = _extract_usd_price(inner, depth + 1)
+            if p:
+                return p
+        else:
+            p = _safe_float(inner, None)
+            if p and p > 0:
+                return p
+    return None
+
+
+def _extract_rates_usd(rates, contract: str):
+    """Extract OUR token's USD price from a /v2/rates 'rates' mapping.
+
+    Real shape: {"rates": {"<address>": {"prices": {"USD": 0.0042}, ...}}}.
+    Never falls back to another token's price (e.g. TON) — that would be
+    worse than no price at all.
+    """
+    if not isinstance(rates, dict) or not rates:
+        return None
+    # 1) exact key — the address exactly as we sent it
+    if contract in rates:
+        p = _extract_usd_price(rates[contract])
+        if p:
+            return p
+    # 2) address-like keys that refer to our token (raw 0:… vs EQ… forms)
+    for key, value in rates.items():
+        if _token_id_matches(str(key), contract):
+            p = _extract_usd_price(value)
+            if p:
+                return p
+    # 3) single-entry response (we queried exactly one token) — but never
+    #    accept the native-coin entry if that's all we got
+    if len(rates) == 1:
+        key = str(next(iter(rates)))
+        if key.upper() not in ("TON", "GRAM"):
+            p = _extract_usd_price(rates[next(iter(rates))])
+            if p:
+                return p
+    # 4) flat currency map {"usd": 2.5, "eur": 2.3}
+    for key in ("usd", "USD"):
+        p = _safe_float(rates.get(key), None)
+        if p and p > 0:
+            return p
+    return None
+
+
+def _extract_chart_price(data):
+    """Latest positive price from /v2/rates/chart {'points': [[ts, price], …]}."""
+    if not isinstance(data, dict):
+        return None
+    points = data.get("points") or data.get("chart") or []
+    if not isinstance(points, list):
+        return None
+    for pt in reversed(points):  # most recent first
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            p = _safe_float(pt[1], None)
+            if p and p > 0:
+                return p
+        elif isinstance(pt, dict):
+            p = _extract_usd_price(pt)
+            if p:
+                return p
+    return None
+
+
+def _tonapi_snippet(data, limit: int = 200) -> str:
+    """Compact, secret-free description of a response for the Logs.
+
+    Shows the top-level keys plus a short raw-JSON excerpt so a missing
+    price field is diagnosable without ever printing credentials
+    (TonAPI responses contain no secrets).
+    """
+    try:
+        if isinstance(data, dict):
+            keys = list(data.keys())[:12]
+        else:
+            keys = type(data).__name__
+        raw = json.dumps(data, ensure_ascii=False, default=str)[:limit]
+        return f"keys={keys} raw={raw}"
+    except Exception:
+        return "<unserializable>"
+
+
+def _fetch_price_from_tonapi(contract: str):
+    """Fallback USD price from TonAPI. Returns (price_or_None, note). Never raises.
+
+    Tries, in order (no API key required; optional TONAPI_API_KEY raises
+    rate limits):
+      1) GET /v2/jettons/{contract}   — many price shapes
+      2) GET /v2/rates?tokens=…&currencies=usd — rates.<tok>.prices.USD
+      3) GET /v2/rates/chart?token=…&currency=usd — last chart point
+    When a 200 response carries no usable price, a short keys+raw snippet
+    is appended to the note so the 'No price for …' warning explains WHY.
+    """
+    headers = {}
+    api_key = os.getenv("TONAPI_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    notes = []
+
+    # 1) jetton info
+    try:
+        resp = requests.get(f"{TONAPI_BASE_URL}/jettons/{contract}", headers=headers, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            price = _extract_usd_price(data)
+            if price:
+                return price, "tonapi /jettons"
+            notes.append(f"jetton 200 no price ({_tonapi_snippet(data)})")
+        else:
+            notes.append(f"jetton HTTP {resp.status_code}")
+    except Exception as e:
+        notes.append(f"jetton error: {e}")
+
+    # 2) rates (real shape: rates.<address>.prices.USD)
+    try:
+        resp = requests.get(
+            f"{TONAPI_BASE_URL}/rates",
+            params={"tokens": contract, "currencies": "usd"},
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            price = _extract_rates_usd(data.get("rates"), contract)
+            if price:
+                return price, "tonapi /rates"
+            notes.append(f"rates 200 no price ({_tonapi_snippet(data)})")
+        else:
+            notes.append(f"rates HTTP {resp.status_code}")
+    except Exception as e:
+        notes.append(f"rates error: {e}")
+
+    # 3) chart fallback — often works for tokens /rates 404s on
+    try:
+        resp = requests.get(
+            f"{TONAPI_BASE_URL}/rates/chart",
+            params={
+                "token": contract,
+                "currency": "usd",
+                "start_date": int(time.time()) - 86400,
+            },
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            price = _extract_chart_price(data)
+            if price:
+                return price, "tonapi /rates/chart"
+            notes.append(f"chart 200 no points ({_tonapi_snippet(data)})")
+        else:
+            notes.append(f"chart HTTP {resp.status_code}")
+    except Exception as e:
+        notes.append(f"chart error: {e}")
+
+    return None, "; ".join(notes)
+
+
 def _safe_get_pool_info(contract: str) -> dict:
-    """Fetch price + top-pool info from GeckoTerminal. NEVER raises.
+    """Fetch price + top-pool info (GeckoTerminal, TonAPI fallback). NEVER raises.
 
     Returns a dict that may contain: priceUsd / price, liquidity_usd,
     address (pool contract), dex_id, dex_name, volume_usd_24h,
-    price_change_24h. Returns {} when nothing could be fetched.
+    price_change_24h, price_source. Returns {} when nothing could be fetched.
+
+    Every failure path logs the precise reason (HTTP status of each call,
+    pools seen, chosen pool/side, TonAPI note) so a 'تعذر جلب السعر' reply
+    is always diagnosable from the Logs.
     """
     info = {}
     if not contract:
         return info
+
+    token_http = pools_http = None
+    pools_seen = 0
 
     try:
         # 1) Token level: authoritative USD price (+ total reserve as liquidity fallback)
@@ -767,67 +1126,112 @@ def _safe_get_pool_info(contract: str) -> dict:
             f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}",
             timeout=10,
         )
+        token_http = resp.status_code
         if resp.status_code == 200:
             data = (resp.json() or {}).get("data") or {}
             attrs = data.get("attributes") or {}
             price = _safe_float(attrs.get("price_usd"), None)
             if price is None:
                 price = _safe_float(attrs.get("price"), None)
-            if price is not None:
+            if price is not None and price > 0:
                 info["priceUsd"] = price
                 info["price"] = price
+                info["price_source"] = "gecko token"
             reserve = _safe_float(attrs.get("total_reserve_in_usd"), None)
             if reserve is not None:
                 info["liquidity_usd"] = reserve
+        else:
+            logger.info("GeckoTerminal token HTTP %s for %s", resp.status_code, contract)
     except Exception as e:
         logger.warning("_safe_get_pool_info token fetch failed for %s: %s", contract, e)
 
     try:
-        # 2) Top pool: address, real liquidity, dex, 24h volume/change
+        # 2) Top pools: metadata from the top pool; price from the FIRST pool
+        #    that attributes a non-null price to OUR side (base or quote).
+        #    The old code inspected only pools[0] and blindly took the quote
+        #    price when the base id didn't match — a null price on the top
+        #    pool (or a side-mismatch) made the whole fetch fail.
         resp = requests.get(
             f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}/pools",
             params={"page": 1},
             timeout=10,
         )
+        pools_http = resp.status_code
         if resp.status_code == 200:
             pools = (resp.json() or {}).get("data") or []
             if isinstance(pools, list) and pools:
-                top = pools[0] or {}
-                attrs = top.get("attributes") or {}
-                rel = top.get("relationships") or {}
+                pools_seen = len(pools)
 
-                pool_addr = attrs.get("address")
+                # Metadata (pool address, liquidity, dex, volume) from the top pool
+                top = pools[0] or {}
+                t_attrs = top.get("attributes") or {}
+                t_rel = top.get("relationships") or {}
+
+                pool_addr = t_attrs.get("address")
                 if pool_addr:
                     info["address"] = pool_addr
 
-                reserve = _safe_float(attrs.get("reserve_in_usd"), None)
+                reserve = _safe_float(t_attrs.get("reserve_in_usd"), None)
                 if reserve is not None:
                     info["liquidity_usd"] = reserve
 
-                dex_id = ((rel.get("dex") or {}).get("data") or {}).get("id")
+                dex_id = ((t_rel.get("dex") or {}).get("data") or {}).get("id")
                 if dex_id:
                     info["dex_id"] = dex_id
                     info["dex_name"] = _normalize_dex_name(dex_id)
 
-                # Our token may be the base or the quote side of the pool
-                if "priceUsd" not in info:
-                    base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
-                    if base_id.endswith(contract):
-                        pool_price = _safe_float(attrs.get("base_token_price_usd"), None)
-                    else:
-                        pool_price = _safe_float(attrs.get("quote_token_price_usd"), None)
-                    if pool_price is not None:
-                        info["priceUsd"] = pool_price
-                        info["price"] = pool_price
-
-                vol24 = _safe_float((attrs.get("volume_usd") or {}).get("h24"), None)
+                vol24 = _safe_float((t_attrs.get("volume_usd") or {}).get("h24"), None)
                 if vol24 is not None:
                     info["volume_usd_24h"] = vol24
-                chg24 = _safe_float((attrs.get("price_change_percentage") or {}).get("h24"), None)
+                chg24 = _safe_float((t_attrs.get("price_change_percentage") or {}).get("h24"), None)
                 if chg24 is not None:
                     info["price_change_24h"] = chg24
+
+                # Price search across pools: our token as base OR quote side
+                for idx, pool in enumerate(pools[:5]):
+                    if not isinstance(pool, dict) or "priceUsd" in info:
+                        break
+                    p_attrs = pool.get("attributes") or {}
+                    p_rel = pool.get("relationships") or {}
+                    base_id = ((p_rel.get("base_token") or {}).get("data") or {}).get("id") or ""
+                    quote_id = ((p_rel.get("quote_token") or {}).get("data") or {}).get("id") or ""
+                    if _token_id_matches(base_id, contract):
+                        side, raw = "base", p_attrs.get("base_token_price_usd")
+                    elif _token_id_matches(quote_id, contract):
+                        side, raw = "quote", p_attrs.get("quote_token_price_usd")
+                    else:
+                        continue  # cannot attribute this pool's price to our token
+                    pool_price = _safe_float(raw, None)
+                    if pool_price is not None and pool_price > 0:
+                        p_addr = p_attrs.get("address") or f"#{idx + 1}"
+                        info["priceUsd"] = pool_price
+                        info["price"] = pool_price
+                        info["price_source"] = f"pool {p_addr} ({side})"
+                        logger.info(
+                            "Pool price for %s: %s side = %s via %s (pool %s)",
+                            contract, side, pool_price,
+                            info.get("dex_name") or "top", p_addr,
+                        )
+                        break
+        else:
+            logger.info("GeckoTerminal pools HTTP %s for %s", resp.status_code, contract)
     except Exception as e:
         logger.warning("_safe_get_pool_info pools fetch failed for %s: %s", contract, e)
+
+    # 3) TonAPI fallback — a token that HAS a pool/price on the network must
+    #    not fail just because GeckoTerminal rate-limited us or lacks it.
+    if "priceUsd" not in info:
+        t_price, t_note = _fetch_price_from_tonapi(contract)
+        if t_price:
+            info["priceUsd"] = t_price
+            info["price"] = t_price
+            info["price_source"] = t_note
+            logger.info("Price fallback OK for %s via %s: %s", contract, t_note, t_price)
+        else:
+            logger.warning(
+                "No price for %s — gecko token HTTP=%s, pools HTTP=%s (pools seen=%s), tonapi: %s",
+                contract, token_http, pools_http, pools_seen, t_note,
+            )
 
     return info
 
@@ -940,8 +1344,8 @@ def build_market_context(token, state, pool_info) -> str:
     if change is not None:
         lines.append(f"📈 تغيّر 24س: {change:+.2f}%")
     dex_name = str(pool_info.get("dex_name") or "غير معروف")
-    pool_addr = str(pool_info.get("address") or "N/A")
-    lines.append(f"🏦 {html.escape(dex_name)} | حوض: <code>{pool_addr[:20]}</code>")
+    pool_addr = html.escape(str(pool_info.get("address") or "N/A")[:20])
+    lines.append(f"🏦 {html.escape(dex_name)} | حوض: <code>{pool_addr}</code>")
     peak = _safe_float(state.get("peak_price"))
     if peak > 0 and price:
         drop = (peak - price) / peak * 100.0
@@ -1181,7 +1585,7 @@ def _build_levels_message(name: str) -> str:
     lines = [f"📊 <b>المستويات - {html.escape(tname)}</b>"]
     contract = str(token.get("contract") or "")
     if contract:
-        lines.append(f"🔗 العقد: <code>{contract}</code>")
+        lines.append(f"🔗 العقد: <code>{html.escape(contract)}</code>")
     target = _safe_float(token.get("target_sell_price"))
     if target > 0:
         lines.append(f"🏁 السعر الهدف المحفوظ: <code>{target}</code>")
@@ -1257,11 +1661,47 @@ def get_top_pool_and_price(contract: str):
     return info.get("address"), price
 
 
+# ============ Contract validation (add-token flow) ============
+_TON_RAW_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")     # raw hex address
+_TON_USER_RE = re.compile(r"^[A-Za-z0-9_-]{48}$")      # user-friendly EQ/UQ/... base64url
+
+
+def _is_valid_ton_address(text: str) -> bool:
+    """Accept raw hex (0x + 64 hex chars) or user-friendly base64url (48 chars)."""
+    if not text or len(text) > 200:
+        return False
+    return bool(_TON_RAW_RE.match(text) or _TON_USER_RE.match(text))
+
+
+def _fetch_token_preview(contract: str):
+    """Live API check of the contract against GeckoTerminal.
+
+    Returns (ok, error_message_arabic, symbol). NEVER raises — network and
+    API failures become a clear user-facing message instead of silence.
+    """
+    try:
+        resp = requests.get(
+            f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}",
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            attrs = ((resp.json() or {}).get("data") or {}).get("attributes") or {}
+            symbol = str(attrs.get("symbol") or attrs.get("name") or "").strip()
+            return True, "", symbol
+        if resp.status_code == 404:
+            return False, "❌ العقد غير موجود على شبكة TON أو لا توجد له بيانات في المصدر بعد.", ""
+        return False, f"❌ تعذر التحقق من العقد (رمز الخدمة {resp.status_code}) — أعد المحاولة لاحقاً.", ""
+    except Exception as e:
+        logger.error("Contract API request failed for %s: %s", contract, e)
+        return False, "❌ تعذر جلب بيانات العقد من API — تحقق من الاتصال وأعد إرسال العقد.", ""
+
+
 # ============ Free-text / conversation router (registered LAST) ============
 # telebot runs the FIRST matching handler only, so everything registered above
 # keeps priority; this router only sees free text and unknown commands.
 
 @bot.message_handler(func=lambda m: True, content_types=['text'])
+@_safe_handler
 def handle_free_text(message: types.Message):
     if not is_authorized(message):
         return
@@ -1270,17 +1710,37 @@ def handle_free_text(message: types.Message):
     state = user_states.get(chat_id) or {}
     step = state.get("step")
     data = state.get("data") or {}
+    logger.debug("Free-text router: chat=%s step=%r text=%.60r", chat_id, step, text)
 
     # ---- Conversation: add token (contract → name → price → side) ----
     if step == "add_contract":
-        if not text or len(text) > 200:
-            _reply(message, "❌ العقد غير صالح — أعد الإرسال أو اضغط 🔙 رجوع للقائمة.", BACK_KEYBOARD)
+        logger.info("Contract handler entered: chat=%s step=add_contract text=%.80r", chat_id, text)
+        if not _is_valid_ton_address(text):
+            logger.warning("Contract rejected (bad format): chat=%s text=%.80r", chat_id, text)
+            _reply(
+                message,
+                "❌ <b>عنوان العقد غير صالح</b> — أرسل عنوان TON صحيح:\n"
+                "• صيغة المستخدم: <code>EQ…</code> (48 رمزاً) أو\n"
+                "• الصيغة الخام: <code>0x</code> + 64 خانة.\n"
+                "أعد الإرسال أو اضغط 🔙 رجوع للقائمة.",
+                BACK_KEYBOARD,
+            )
             return
+        ok, err, symbol = _fetch_token_preview(text)
+        if not ok:
+            logger.error("Contract API check failed: chat=%s contract=%s → %s", chat_id, text, err)
+            _reply(message, err + "\n\nأعد إرسال العقد بعد التأكد، أو اضغط 🔙 رجوع للقائمة.", BACK_KEYBOARD)
+            return
+        logger.info("Contract accepted: chat=%s contract=%s symbol=%s", chat_id, text, symbol or "?")
         data["contract"] = text
         state["data"] = data
         state["step"] = "add_name"
         user_states[chat_id] = state
-        _reply(message, "🏷️ أرسل <b>اسم العملة</b> (مثال: VICX):", BACK_KEYBOARD)
+        if symbol:
+            hint = f"🏷️ أرسل <b>اسم العملة</b> (المقترح: <code>{html.escape(symbol)}</code>):"
+        else:
+            hint = "🏷️ أرسل <b>اسم العملة</b> (مثال: VICX):"
+        _reply(message, hint, BACK_KEYBOARD)
         return
 
     if step == "add_name":
