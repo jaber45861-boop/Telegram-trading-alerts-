@@ -917,29 +917,147 @@ def _token_id_matches(rel_id: str, contract: str) -> bool:
     return tail.lower() == contract.lower()
 
 
+def _extract_usd_price(data, depth: int = 0):
+    """Pull a positive USD price out of any known TonAPI payload shape.
+
+    Handles (recursively, max depth 3): plain numbers/strings,
+    {"usd": …} / {"USD": …} / {"price_usd": …}, {"price": {...}},
+    {"prices": {"USD": …}} (the real /v2/rates entry shape), and
+    JSON:API-ish {"data": {"attributes": …}} wraps. Returns float>0 or None.
+    """
+    if depth > 3 or data is None:
+        return None
+    if isinstance(data, (int, float, str)):
+        p = _safe_float(data, None)
+        return p if p and p > 0 else None
+    if not isinstance(data, dict):
+        return None
+    for key in ("usd", "USD", "price_usd", "priceUSD"):
+        p = _safe_float(data.get(key), None)
+        if p and p > 0:
+            return p
+    for key in ("price", "prices", "data", "attributes", "jetton"):
+        if key not in data:
+            continue
+        inner = data.get(key)
+        if isinstance(inner, (dict, list)):
+            if isinstance(inner, list):
+                continue
+            p = _extract_usd_price(inner, depth + 1)
+            if p:
+                return p
+        else:
+            p = _safe_float(inner, None)
+            if p and p > 0:
+                return p
+    return None
+
+
+def _extract_rates_usd(rates, contract: str):
+    """Extract OUR token's USD price from a /v2/rates 'rates' mapping.
+
+    Real shape: {"rates": {"<address>": {"prices": {"USD": 0.0042}, ...}}}.
+    Never falls back to another token's price (e.g. TON) — that would be
+    worse than no price at all.
+    """
+    if not isinstance(rates, dict) or not rates:
+        return None
+    # 1) exact key — the address exactly as we sent it
+    if contract in rates:
+        p = _extract_usd_price(rates[contract])
+        if p:
+            return p
+    # 2) address-like keys that refer to our token (raw 0:… vs EQ… forms)
+    for key, value in rates.items():
+        if _token_id_matches(str(key), contract):
+            p = _extract_usd_price(value)
+            if p:
+                return p
+    # 3) single-entry response (we queried exactly one token) — but never
+    #    accept the native-coin entry if that's all we got
+    if len(rates) == 1:
+        key = str(next(iter(rates)))
+        if key.upper() not in ("TON", "GRAM"):
+            p = _extract_usd_price(rates[next(iter(rates))])
+            if p:
+                return p
+    # 4) flat currency map {"usd": 2.5, "eur": 2.3}
+    for key in ("usd", "USD"):
+        p = _safe_float(rates.get(key), None)
+        if p and p > 0:
+            return p
+    return None
+
+
+def _extract_chart_price(data):
+    """Latest positive price from /v2/rates/chart {'points': [[ts, price], …]}."""
+    if not isinstance(data, dict):
+        return None
+    points = data.get("points") or data.get("chart") or []
+    if not isinstance(points, list):
+        return None
+    for pt in reversed(points):  # most recent first
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            p = _safe_float(pt[1], None)
+            if p and p > 0:
+                return p
+        elif isinstance(pt, dict):
+            p = _extract_usd_price(pt)
+            if p:
+                return p
+    return None
+
+
+def _tonapi_snippet(data, limit: int = 200) -> str:
+    """Compact, secret-free description of a response for the Logs.
+
+    Shows the top-level keys plus a short raw-JSON excerpt so a missing
+    price field is diagnosable without ever printing credentials
+    (TonAPI responses contain no secrets).
+    """
+    try:
+        if isinstance(data, dict):
+            keys = list(data.keys())[:12]
+        else:
+            keys = type(data).__name__
+        raw = json.dumps(data, ensure_ascii=False, default=str)[:limit]
+        return f"keys={keys} raw={raw}"
+    except Exception:
+        return "<unserializable>"
+
+
 def _fetch_price_from_tonapi(contract: str):
     """Fallback USD price from TonAPI. Returns (price_or_None, note). Never raises.
 
-    Tries GET /v2/jettons/{contract} (price.usd) first, then the dedicated
-    GET /v2/rates?tokens=…&currencies=usd endpoint.
+    Tries, in order (no API key required; optional TONAPI_API_KEY raises
+    rate limits):
+      1) GET /v2/jettons/{contract}   — many price shapes
+      2) GET /v2/rates?tokens=…&currencies=usd — rates.<tok>.prices.USD
+      3) GET /v2/rates/chart?token=…&currency=usd — last chart point
+    When a 200 response carries no usable price, a short keys+raw snippet
+    is appended to the note so the 'No price for …' warning explains WHY.
     """
     headers = {}
     api_key = os.getenv("TONAPI_API_KEY")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     notes = []
+
+    # 1) jetton info
     try:
         resp = requests.get(f"{TONAPI_BASE_URL}/jettons/{contract}", headers=headers, timeout=10)
         if resp.status_code == 200:
             data = resp.json() or {}
-            price = _safe_float((data.get("price") or {}).get("usd"), None)
-            if price is None:
-                price = _safe_float(data.get("price_usd"), None)
-            if price is not None and price > 0:
+            price = _extract_usd_price(data)
+            if price:
                 return price, "tonapi /jettons"
-        notes.append(f"jetton HTTP {resp.status_code}")
+            notes.append(f"jetton 200 no price ({_tonapi_snippet(data)})")
+        else:
+            notes.append(f"jetton HTTP {resp.status_code}")
     except Exception as e:
         notes.append(f"jetton error: {e}")
+
+    # 2) rates (real shape: rates.<address>.prices.USD)
     try:
         resp = requests.get(
             f"{TONAPI_BASE_URL}/rates",
@@ -948,18 +1066,39 @@ def _fetch_price_from_tonapi(contract: str):
             timeout=10,
         )
         if resp.status_code == 200:
-            rates = (resp.json() or {}).get("rates") or {}
-            entry = rates.get(contract)
-            if entry is None and rates:
-                # single-token query: accept the only entry even if the key
-                # uses a different address form (raw 0:… vs EQ…)
-                entry = next(iter(rates.values()), None)
-            price = _safe_float((entry or {}).get("usd"), None)
-            if price is not None and price > 0:
+            data = resp.json() or {}
+            price = _extract_rates_usd(data.get("rates"), contract)
+            if price:
                 return price, "tonapi /rates"
-        notes.append(f"rates HTTP {resp.status_code}")
+            notes.append(f"rates 200 no price ({_tonapi_snippet(data)})")
+        else:
+            notes.append(f"rates HTTP {resp.status_code}")
     except Exception as e:
         notes.append(f"rates error: {e}")
+
+    # 3) chart fallback — often works for tokens /rates 404s on
+    try:
+        resp = requests.get(
+            f"{TONAPI_BASE_URL}/rates/chart",
+            params={
+                "token": contract,
+                "currency": "usd",
+                "start_date": int(time.time()) - 86400,
+            },
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            price = _extract_chart_price(data)
+            if price:
+                return price, "tonapi /rates/chart"
+            notes.append(f"chart 200 no points ({_tonapi_snippet(data)})")
+        else:
+            notes.append(f"chart HTTP {resp.status_code}")
+    except Exception as e:
+        notes.append(f"chart error: {e}")
+
     return None, "; ".join(notes)
 
 
