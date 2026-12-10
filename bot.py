@@ -380,10 +380,15 @@ def _resolve_trade_price(token: dict, arg_price: str = None):
             return p, "يدوي"
         except ValueError:
             return None, "❌ السعر يجب أن يكون رقماً صحيحاً"
-    # ✅ Safe GeckoTerminal price fetch with fallback
+    # ✅ Safe GeckoTerminal price fetch (TonAPI fallback inside) with logging
     pool_addr, price = get_top_pool_and_price(token["contract"])
     if not price:
-        return None, "❌ تعذر جلب السعر الحالي من GeckoTerminal."
+        logger.warning(
+            "Trade price unavailable for %s (contract=%s, pool=%s) — see the "
+            "preceding _safe_get_pool_info warning for HTTP statuses/reason.",
+            token.get("name"), token.get("contract"), pool_addr,
+        )
+        return None, "❌ تعذر جلب السعر الحالي من GeckoTerminal/TonAPI — تحقق من العقد وأعد المحاولة."
     return price, "سعر السوق الحالي"
 
 
@@ -898,16 +903,83 @@ def format_price(price) -> str:
 TONAPI_BASE_URL = os.getenv("TONAPI_BASE_URL", "https://tonapi.io/v2")
 
 
+def _token_id_matches(rel_id: str, contract: str) -> bool:
+    """True when a GeckoTerminal relationship id refers to our token.
+
+    Relationship ids look like 'ton_EQ…' / 'ton_0:hex' (network-prefixed) but
+    may also be the bare address — match both forms.
+    """
+    if not rel_id or not contract:
+        return False
+    if rel_id == contract or rel_id.endswith(contract):
+        return True
+    tail = rel_id.split("_", 1)[-1]
+    return tail.lower() == contract.lower()
+
+
+def _fetch_price_from_tonapi(contract: str):
+    """Fallback USD price from TonAPI. Returns (price_or_None, note). Never raises.
+
+    Tries GET /v2/jettons/{contract} (price.usd) first, then the dedicated
+    GET /v2/rates?tokens=…&currencies=usd endpoint.
+    """
+    headers = {}
+    api_key = os.getenv("TONAPI_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    notes = []
+    try:
+        resp = requests.get(f"{TONAPI_BASE_URL}/jettons/{contract}", headers=headers, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            price = _safe_float((data.get("price") or {}).get("usd"), None)
+            if price is None:
+                price = _safe_float(data.get("price_usd"), None)
+            if price is not None and price > 0:
+                return price, "tonapi /jettons"
+        notes.append(f"jetton HTTP {resp.status_code}")
+    except Exception as e:
+        notes.append(f"jetton error: {e}")
+    try:
+        resp = requests.get(
+            f"{TONAPI_BASE_URL}/rates",
+            params={"tokens": contract, "currencies": "usd"},
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            rates = (resp.json() or {}).get("rates") or {}
+            entry = rates.get(contract)
+            if entry is None and rates:
+                # single-token query: accept the only entry even if the key
+                # uses a different address form (raw 0:… vs EQ…)
+                entry = next(iter(rates.values()), None)
+            price = _safe_float((entry or {}).get("usd"), None)
+            if price is not None and price > 0:
+                return price, "tonapi /rates"
+        notes.append(f"rates HTTP {resp.status_code}")
+    except Exception as e:
+        notes.append(f"rates error: {e}")
+    return None, "; ".join(notes)
+
+
 def _safe_get_pool_info(contract: str) -> dict:
-    """Fetch price + top-pool info from GeckoTerminal. NEVER raises.
+    """Fetch price + top-pool info (GeckoTerminal, TonAPI fallback). NEVER raises.
 
     Returns a dict that may contain: priceUsd / price, liquidity_usd,
     address (pool contract), dex_id, dex_name, volume_usd_24h,
-    price_change_24h. Returns {} when nothing could be fetched.
+    price_change_24h, price_source. Returns {} when nothing could be fetched.
+
+    Every failure path logs the precise reason (HTTP status of each call,
+    pools seen, chosen pool/side, TonAPI note) so a 'تعذر جلب السعر' reply
+    is always diagnosable from the Logs.
     """
     info = {}
     if not contract:
         return info
+
+    token_http = pools_http = None
+    pools_seen = 0
 
     try:
         # 1) Token level: authoritative USD price (+ total reserve as liquidity fallback)
@@ -915,67 +987,112 @@ def _safe_get_pool_info(contract: str) -> dict:
             f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}",
             timeout=10,
         )
+        token_http = resp.status_code
         if resp.status_code == 200:
             data = (resp.json() or {}).get("data") or {}
             attrs = data.get("attributes") or {}
             price = _safe_float(attrs.get("price_usd"), None)
             if price is None:
                 price = _safe_float(attrs.get("price"), None)
-            if price is not None:
+            if price is not None and price > 0:
                 info["priceUsd"] = price
                 info["price"] = price
+                info["price_source"] = "gecko token"
             reserve = _safe_float(attrs.get("total_reserve_in_usd"), None)
             if reserve is not None:
                 info["liquidity_usd"] = reserve
+        else:
+            logger.info("GeckoTerminal token HTTP %s for %s", resp.status_code, contract)
     except Exception as e:
         logger.warning("_safe_get_pool_info token fetch failed for %s: %s", contract, e)
 
     try:
-        # 2) Top pool: address, real liquidity, dex, 24h volume/change
+        # 2) Top pools: metadata from the top pool; price from the FIRST pool
+        #    that attributes a non-null price to OUR side (base or quote).
+        #    The old code inspected only pools[0] and blindly took the quote
+        #    price when the base id didn't match — a null price on the top
+        #    pool (or a side-mismatch) made the whole fetch fail.
         resp = requests.get(
             f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}/pools",
             params={"page": 1},
             timeout=10,
         )
+        pools_http = resp.status_code
         if resp.status_code == 200:
             pools = (resp.json() or {}).get("data") or []
             if isinstance(pools, list) and pools:
-                top = pools[0] or {}
-                attrs = top.get("attributes") or {}
-                rel = top.get("relationships") or {}
+                pools_seen = len(pools)
 
-                pool_addr = attrs.get("address")
+                # Metadata (pool address, liquidity, dex, volume) from the top pool
+                top = pools[0] or {}
+                t_attrs = top.get("attributes") or {}
+                t_rel = top.get("relationships") or {}
+
+                pool_addr = t_attrs.get("address")
                 if pool_addr:
                     info["address"] = pool_addr
 
-                reserve = _safe_float(attrs.get("reserve_in_usd"), None)
+                reserve = _safe_float(t_attrs.get("reserve_in_usd"), None)
                 if reserve is not None:
                     info["liquidity_usd"] = reserve
 
-                dex_id = ((rel.get("dex") or {}).get("data") or {}).get("id")
+                dex_id = ((t_rel.get("dex") or {}).get("data") or {}).get("id")
                 if dex_id:
                     info["dex_id"] = dex_id
                     info["dex_name"] = _normalize_dex_name(dex_id)
 
-                # Our token may be the base or the quote side of the pool
-                if "priceUsd" not in info:
-                    base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
-                    if base_id.endswith(contract):
-                        pool_price = _safe_float(attrs.get("base_token_price_usd"), None)
-                    else:
-                        pool_price = _safe_float(attrs.get("quote_token_price_usd"), None)
-                    if pool_price is not None:
-                        info["priceUsd"] = pool_price
-                        info["price"] = pool_price
-
-                vol24 = _safe_float((attrs.get("volume_usd") or {}).get("h24"), None)
+                vol24 = _safe_float((t_attrs.get("volume_usd") or {}).get("h24"), None)
                 if vol24 is not None:
                     info["volume_usd_24h"] = vol24
-                chg24 = _safe_float((attrs.get("price_change_percentage") or {}).get("h24"), None)
+                chg24 = _safe_float((t_attrs.get("price_change_percentage") or {}).get("h24"), None)
                 if chg24 is not None:
                     info["price_change_24h"] = chg24
+
+                # Price search across pools: our token as base OR quote side
+                for idx, pool in enumerate(pools[:5]):
+                    if not isinstance(pool, dict) or "priceUsd" in info:
+                        break
+                    p_attrs = pool.get("attributes") or {}
+                    p_rel = pool.get("relationships") or {}
+                    base_id = ((p_rel.get("base_token") or {}).get("data") or {}).get("id") or ""
+                    quote_id = ((p_rel.get("quote_token") or {}).get("data") or {}).get("id") or ""
+                    if _token_id_matches(base_id, contract):
+                        side, raw = "base", p_attrs.get("base_token_price_usd")
+                    elif _token_id_matches(quote_id, contract):
+                        side, raw = "quote", p_attrs.get("quote_token_price_usd")
+                    else:
+                        continue  # cannot attribute this pool's price to our token
+                    pool_price = _safe_float(raw, None)
+                    if pool_price is not None and pool_price > 0:
+                        p_addr = p_attrs.get("address") or f"#{idx + 1}"
+                        info["priceUsd"] = pool_price
+                        info["price"] = pool_price
+                        info["price_source"] = f"pool {p_addr} ({side})"
+                        logger.info(
+                            "Pool price for %s: %s side = %s via %s (pool %s)",
+                            contract, side, pool_price,
+                            info.get("dex_name") or "top", p_addr,
+                        )
+                        break
+        else:
+            logger.info("GeckoTerminal pools HTTP %s for %s", resp.status_code, contract)
     except Exception as e:
         logger.warning("_safe_get_pool_info pools fetch failed for %s: %s", contract, e)
+
+    # 3) TonAPI fallback — a token that HAS a pool/price on the network must
+    #    not fail just because GeckoTerminal rate-limited us or lacks it.
+    if "priceUsd" not in info:
+        t_price, t_note = _fetch_price_from_tonapi(contract)
+        if t_price:
+            info["priceUsd"] = t_price
+            info["price"] = t_price
+            info["price_source"] = t_note
+            logger.info("Price fallback OK for %s via %s: %s", contract, t_note, t_price)
+        else:
+            logger.warning(
+                "No price for %s — gecko token HTTP=%s, pools HTTP=%s (pools seen=%s), tonapi: %s",
+                contract, token_http, pools_http, pools_seen, t_note,
+            )
 
     return info
 
