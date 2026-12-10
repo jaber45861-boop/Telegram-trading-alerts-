@@ -14,6 +14,7 @@ from config import (
     RSI_AGGREGATE, OHLCV_LIMIT, PORT, DEFAULT_TOKENS,
     BUY_DIP_PCTS_DEFAULT, SELL_TIER_PCTS_DEFAULT,
     POST_SELL_PULLBACK_PCT_DEFAULT, PULLBACK_AFTER_PROFIT_PCT_DEFAULT,
+    TRAILING_PULLBACK_PCT_DEFAULT,
     TIER_COOLDOWN_PERIOD, SHARP_DROP_PCT_DEFAULT,
     MIN_LIQUIDITY_USD_DEFAULT, PRICE_IMPACT_REF_USD_DEFAULT, MAX_POOLS_TO_COMPARE
 )
@@ -83,24 +84,31 @@ def health():
 
 
 def send_telegram(msg: str, chat_id: str = None) -> bool:
-    """Send message via Telegram Bot API with HTML error protection."""
+    """Send a message via the Telegram Bot API (HTML parse mode).
+
+    Keeps intentional HTML formatting (<b>, <code>, ...) intact. If Telegram
+    rejects the message because of malformed HTML (HTTP 400), it retries once
+    with the whole text escaped so the alert is still delivered.
+    """
     target_chat = chat_id or CHAT_ID
     if not target_chat:
         logger.warning("CHAT_ID not configured, cannot send message")
         return False
 
-    # ✅ Escape any raw HTML tags in the message to prevent Telegram API 400
-    safe_msg = html.escape(msg) if any(c in msg for c in '<>') else msg
-
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": target_chat, "text": msg, "parse_mode": "HTML"}
     try:
-        response = requests.post(
-            url,
-            json={"chat_id": target_chat, "text": safe_msg, "parse_mode": "HTML"},
-            timeout=10
-        )
-        response.raise_for_status()
-        return True
+        response = requests.post(url, json=payload, timeout=10)
+        if response.status_code == 200:
+            return True
+        if response.status_code == 400:
+            # Most likely unbalanced HTML — fall back to fully escaped text.
+            logger.warning("sendMessage returned 400, retrying with escaped text: %s", response.text[:200])
+            payload["text"] = html.escape(msg)
+            retry = requests.post(url, json=payload, timeout=10)
+            return retry.status_code == 200
+        logger.error("Telegram Error: HTTP %s %s", response.status_code, response.text[:200])
+        return False
     except Exception as e:
         logger.error(f"Telegram Error: {e}")
         return False
@@ -178,7 +186,16 @@ def check_token(token: dict):
         # --- Sharp drop alert ---
         sharp_cooldown_ok = (now - _safe_float(state.get("last_sharp_drop_alert_ts"))) > int(COOLDOWN_PERIOD or 600)
 
-        if is_sharp_drop and sharp_cooldown_ok:
+        # Skip the sharp-drop alert on known-thin liquidity pools. When liquidity
+        # is unknown (0) we still alert — better too much than none.
+        liquidity_ok = current_liquidity_usd <= 0 or current_liquidity_usd >= float(MIN_LIQUIDITY_USD_DEFAULT or 0)
+        if not liquidity_ok:
+            logger.info(
+                "Skipping sharp-drop alert for %s: liquidity $%.0f < $%.0f minimum",
+                name, current_liquidity_usd, float(MIN_LIQUIDITY_USD_DEFAULT or 0),
+            )
+
+        if is_sharp_drop and sharp_cooldown_ok and liquidity_ok:
             holder_summary = _safe_fetch_holder_summary(contract)
             # ✅ Escape dynamic token name for Telegram HTML safety
             safe_name = html.escape(name)
@@ -186,9 +203,9 @@ def check_token(token: dict):
                 f"⚡ <b>هبوط حاد - {safe_name}</b>\n"
                 f"سعر: <code>{price}</code> | قمة: <code>{_safe_float(state.get('peak_price'))}</code> (-{drop_from_peak:.2f}%)\n\n"
                 f"{build_market_context(token, state, pool_info)}\n\n"
-                f"<b>تحليل الهبوط/السيولة:</b>\n{format_sharp_drop_analysis({'drop_from_peak': drop_from_peak})}\n\n"
+                f"<b>تحليل الهبوط/السيولة:</b>\n{format_sharp_drop_analysis({'drop_from_peak': drop_from_peak, 'price': price, 'peak': _safe_float(state.get('peak_price')), 'liquidity_usd': current_liquidity_usd})}\n\n"
                 f"<b>تركيز الحاملين/حركة المحافظ (تقديري):</b>\n{format_holder_risk_summary(holder_summary)}\n\n"
-                f"📐 المستويات:{html.escape(build_levels_compact(token, state, price))}"  # ✅ Fixed: was build_levels_compact missing
+                f"📐 المستويات: {build_levels_compact(token, state, price)}"
             )
             send_telegram(risk_msg)
             state["last_sharp_drop_alert_ts"] = now
@@ -325,7 +342,8 @@ def update_existing_token(target_identifier: str, field: str, new_value) -> dict
                     if old_name in monitoring_state and old_name != new_name:
                         monitoring_state[new_name] = monitoring_state.pop(old_name)
                         save_state(monitoring_state)
-                elif field == "target_price":
+                elif field in ("target_price", "target_sell_price"):
+                    # Accept both the legacy name and the real token field name.
                     t["target_sell_price"] = float(new_value)
                 elif field == "side":
                     t["side"] = str(new_value).upper()
@@ -388,17 +406,10 @@ def build_side_keyboard() -> types.ReplyKeyboardMarkup:
 
 # ============ Telegram Command & Button Handlers ============
 
-@bot.message_handler(commands=['start', 'help'])
-def handle_start_help(message: types.Message):
-    if not is_authorized(message):
-        return
-
-    chat_id = str(message.chat.id)
-    user_states[chat_id] = {"step": 0, "data": {}}
-
+def _help_text() -> str:
+    """Help message shared by /start, /help and the ℹ️ المساعدة button."""
     tokens = load_tokens()
-    # ✅ Build message with HTML escaping for dynamic parts
-    msg = (
+    return (
         f"🤖 <b>TON Trading Alerts Bot</b>\n\n"
         f"📊 <b>الحالة:</b> يعمل ✅\n"
         f"🪙 <b>العملات المراقبة:</b> {len(tokens)}\n"
@@ -420,9 +431,18 @@ def handle_start_help(message: types.Message):
         f"<code>/add MYTOKEN EQ... 0.001 5.0</code>\n"
         f"<code>/setref MYTOKEN 0.00100</code>"
     )
-    # ✅ Double-escape protection: escape any raw < or > in the message body
-    safe_msg = html.escape(msg) if any(c in msg for c in '<>') else msg
-    bot.reply_to(message, safe_msg, reply_markup=MAIN_KEYBOARD)
+
+
+@bot.message_handler(commands=['start', 'help'])
+def handle_start_help(message: types.Message):
+    if not is_authorized(message):
+        return
+
+    chat_id = str(message.chat.id)
+    user_states[chat_id] = {"step": 0, "data": {}}
+    # NOTE: the help text contains intentional HTML (<b>, <code>) built from
+    # controlled content only — never blanket-escape it or the tags show as text.
+    bot.reply_to(message, _help_text(), reply_markup=MAIN_KEYBOARD)
 
 
 @bot.message_handler(func=lambda m: m.text == "🔙 رجوع للقائمة")
@@ -431,9 +451,284 @@ def handle_back_to_menu(message: types.Message):
         return
     chat_id = str(message.chat.id)
     user_states[chat_id] = {"step": 0, "data": {}}
-    # ✅ Escape any raw HTML in reply text
-    safe_text = html.escape("🏠 <b>القائمة الرئيسية:</b> اختر أمراً من الأزرار بالأسفل.")
-    bot.reply_to(message, safe_text, reply_markup=MAIN_KEYBOARD)
+    bot.reply_to(message, "🏠 <b>القائمة الرئيسية:</b> اختر أمراً من الأزرار بالأسفل.", reply_markup=MAIN_KEYBOARD)
+
+
+# ============ Commands & button flows (shared by polling & webhook modes) ============
+
+BTN_ADD = "➕ إضافة عملة"
+BTN_OVERVIEW = "📋 العملات والمستويات"
+BTN_EDIT = "✏️ تعديل"
+BTN_TRADE = "🎯 شراء / بيع"
+BTN_RESET = "🔄 تصفير / مسح"
+BTN_HELP = "ℹ️ المساعدة"
+SIDE_BUY = "🟢 شراء"
+SIDE_SELL = "🔴 بيع"
+EDIT_NAME = "🏷️ تعديل الاسم"
+EDIT_PRICE = "🎯 تعديل السعر الهدف"
+EDIT_SIDE = "🔄 تعديل نوع العملية"
+
+# State keys owned by the tiered-levels / trade logic (cleared by /resetlevels)
+_LEVEL_STATE_KEYS = (
+    "buy_ref", "buy_ref_ts", "last_trade_side", "sell_price", "sell_ts",
+    "sell_tiers", "trail_active", "trail_peak", "levels_alert_ts",
+)
+
+
+def _reply(message: types.Message, text: str, keyboard=None) -> None:
+    """Reply safely — log instead of raising (webhook mode must not crash)."""
+    try:
+        if keyboard is not None:
+            bot.reply_to(message, text, reply_markup=keyboard)
+        else:
+            bot.reply_to(message, text)
+    except Exception as e:
+        logger.error("Reply failed: %s", e)
+
+
+@bot.message_handler(commands=['list'])
+def handle_list(message: types.Message):
+    if not is_authorized(message):
+        return
+    _reply(message, build_tokens_overview_message(), MAIN_KEYBOARD)
+
+
+@bot.message_handler(commands=['add'])
+def handle_add(message: types.Message):
+    if not is_authorized(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 4:
+        _reply(message, "⚠️ الصيغة: <code>/add الاسم العقد السعر_الهدف [نسبة_التراجع]</code>", MAIN_KEYBOARD)
+        return
+    name = parts[1].strip().upper()
+    contract = parts[2].strip()
+    try:
+        target = float(parts[3].replace(",", "."))
+    except ValueError:
+        _reply(message, "❌ السعر الهدف يجب أن يكون رقماً صحيحاً.", MAIN_KEYBOARD)
+        return
+    if target <= 0:
+        _reply(message, "❌ السعر الهدف يجب أن يكون أكبر من 0.", MAIN_KEYBOARD)
+        return
+    trailing = 4.0
+    if len(parts) >= 5:
+        try:
+            trailing = float(parts[4].replace(",", "."))
+            if trailing <= 0:
+                raise ValueError("negative")
+        except ValueError:
+            _reply(message, "❌ نسبة التراجع يجب أن تكون رقماً موجباً.", MAIN_KEYBOARD)
+            return
+
+    with tokens_lock:
+        tokens = load_tokens()
+        existing = _find_token(tokens, name) or _find_token(tokens, contract)
+        if existing:
+            existing["name"] = name
+            existing["contract"] = contract
+            existing["target_sell_price"] = target
+            existing["trailing_drop_pct"] = trailing
+            action = "تم تحديث"
+        else:
+            tokens.append({
+                "name": name,
+                "contract": contract,
+                "target_sell_price": target,
+                "trailing_drop_pct": trailing,
+                "rsi_overbought": 70.0,
+                "side": "BUY",
+            })
+            action = "تمت إضافة"
+        save_tokens(tokens)
+    ensure_state(name)
+    _reply(
+        message,
+        f"✅ {action} <b>{html.escape(name)}</b> — هدف <code>{target}</code>، تراجع <code>{trailing:g}%</code>.\n\n"
+        + build_tokens_overview_message(),
+        MAIN_KEYBOARD,
+    )
+
+
+@bot.message_handler(commands=['remove'])
+def handle_remove(message: types.Message):
+    if not is_authorized(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        _reply(message, "⚠️ الصيغة: <code>/remove الاسم</code>", MAIN_KEYBOARD)
+        return
+    name = parts[1].strip()
+    with tokens_lock:
+        tokens = load_tokens()
+        token = _find_token(tokens, name)
+        canonical = (token.get("name") or name) if token else None
+        if token:
+            remove_token(tokens, canonical)
+    if not canonical:
+        _reply(message, f"❌ لا توجد عملة باسم <b>{html.escape(name)}</b>.", MAIN_KEYBOARD)
+        return
+    monitoring_state.pop(canonical, None)
+    save_state(monitoring_state)
+    _reply(message, f"🗑 تمت إزالة <b>{html.escape(canonical)}</b>.\n\n" + build_tokens_overview_message(), MAIN_KEYBOARD)
+
+
+@bot.message_handler(commands=['reset'])
+def handle_reset(message: types.Message):
+    if not is_authorized(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        _reply(message, "⚠️ الصيغة: <code>/reset الاسم</code>", MAIN_KEYBOARD)
+        return
+    name = parts[1].strip()
+    token = _find_token(load_tokens(), name)
+    canonical = (token or {}).get("name") or name
+    reset_peak(load_state(), canonical)
+    st = ensure_state(canonical)
+    st["peak_price"] = 0.0
+    save_state(monitoring_state)
+    _reply(message, f"🔄 تمت إعادة تصفير القمة لـ <b>{html.escape(canonical)}</b>.", MAIN_KEYBOARD)
+
+
+def _handle_record_trade(message: types.Message, side: str, cmd: str) -> None:
+    """Shared body for /setref, /buy (side='BUY') and /sell (side='SELL')."""
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        _reply(message, f"⚠️ الصيغة: <code>/{cmd} الاسم [السعر]</code>", MAIN_KEYBOARD)
+        return
+    name = parts[1].strip()
+    token = _find_token(load_tokens(), name)
+    if not token:
+        _reply(message, f"❌ لا توجد عملة باسم <b>{html.escape(name)}</b>. اكتب /list.", MAIN_KEYBOARD)
+        return
+    arg_price = parts[2] if len(parts) >= 3 else None
+    price, note = _resolve_trade_price(token, arg_price)
+    if price is None:
+        _reply(message, note or "❌ تعذر جلب السعر.", MAIN_KEYBOARD)
+        return
+    if side == "BUY":
+        st = _apply_buy(token, price)
+        tiers = st.get("sell_tiers") or []
+        msg = (
+            f"🟢 <b>تم تسجيل الشراء</b> - {html.escape(token['name'])}\n"
+            f"السعر: <code>{price}</code> ({note})\n"
+            f"📦 شرائح البيع المُفعّلة: {len(tiers)}"
+        )
+    else:
+        _apply_sell(token, price)
+        msg = (
+            f"🔴 <b>تم تسجيل البيع</b> - {html.escape(token['name'])}\n"
+            f"السعر: <code>{price}</code> ({note})"
+        )
+    msg += f"\n\n📐 {build_levels_compact(token, ensure_state(token['name']), price)}"
+    _reply(message, msg, MAIN_KEYBOARD)
+
+
+@bot.message_handler(commands=['setref'])
+def handle_setref(message: types.Message):
+    if not is_authorized(message):
+        return
+    _handle_record_trade(message, "BUY", "setref")
+
+
+@bot.message_handler(commands=['buy'])
+def handle_buy(message: types.Message):
+    if not is_authorized(message):
+        return
+    _handle_record_trade(message, "BUY", "buy")
+
+
+@bot.message_handler(commands=['sell'])
+def handle_sell(message: types.Message):
+    if not is_authorized(message):
+        return
+    _handle_record_trade(message, "SELL", "sell")
+
+
+@bot.message_handler(commands=['levels'])
+def handle_levels(message: types.Message):
+    if not is_authorized(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        _reply(message, "⚠️ الصيغة: <code>/levels الاسم</code>", MAIN_KEYBOARD)
+        return
+    _reply(message, _build_levels_message(parts[1].strip()), MAIN_KEYBOARD)
+
+
+@bot.message_handler(commands=['resetlevels'])
+def handle_resetlevels(message: types.Message):
+    if not is_authorized(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        _reply(message, "⚠️ الصيغة: <code>/resetlevels الاسم</code>", MAIN_KEYBOARD)
+        return
+    token = _find_token(load_tokens(), parts[1].strip())
+    canonical = (token or {}).get("name") or parts[1].strip()
+    st = monitoring_state.get(canonical) or ensure_state(canonical)
+    for key in _LEVEL_STATE_KEYS:
+        st.pop(key, None)
+    save_state(monitoring_state)
+    _reply(message, f"🧹 تم مسح مستويات/حالة آخر صفقة لـ <b>{html.escape(canonical)}</b>.", MAIN_KEYBOARD)
+
+
+# --- Reply-keyboard buttons ---
+
+@bot.message_handler(func=lambda m: m.text == BTN_ADD)
+def handle_btn_add(message: types.Message):
+    if not is_authorized(message):
+        return
+    user_states[str(message.chat.id)] = {"step": "add_contract", "data": {}}
+    _reply(message, "📎 أرسل <b>عقد التوكن</b> (Contract address) للعملة التي تريد مراقبتها:", BACK_KEYBOARD)
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_OVERVIEW)
+def handle_btn_overview(message: types.Message):
+    if not is_authorized(message):
+        return
+    _reply(message, build_tokens_overview_message(), MAIN_KEYBOARD)
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_HELP)
+def handle_btn_help(message: types.Message):
+    if not is_authorized(message):
+        return
+    _reply(message, _help_text(), MAIN_KEYBOARD)
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_EDIT)
+def handle_btn_edit(message: types.Message):
+    if not is_authorized(message):
+        return
+    if not load_tokens():
+        _reply(message, "📭 لا توجد عملات بعد — أضف واحدة أولاً بزر ➕ إضافة عملة.", MAIN_KEYBOARD)
+        return
+    user_states[str(message.chat.id)] = {"step": "edit_pick_token", "data": {}}
+    _reply(message, "اختر العملة التي تريد تعديلها:", build_edit_tokens_keyboard())
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_TRADE)
+def handle_btn_trade(message: types.Message):
+    if not is_authorized(message):
+        return
+    if not load_tokens():
+        _reply(message, "📭 لا توجد عملات بعد — أضف واحدة أولاً بزر ➕ إضافة عملة.", MAIN_KEYBOARD)
+        return
+    user_states[str(message.chat.id)] = {"step": "trade_pick_token", "data": {}}
+    _reply(message, "اختر العملة:", build_edit_tokens_keyboard())
+
+
+@bot.message_handler(func=lambda m: m.text == BTN_RESET)
+def handle_btn_reset(message: types.Message):
+    if not is_authorized(message):
+        return
+    if not load_tokens():
+        _reply(message, "📭 لا توجد عملات بعد.", MAIN_KEYBOARD)
+        return
+    user_states[str(message.chat.id)] = {"step": "reset_pick_token", "data": {}}
+    _reply(message, "اختر العملة التي تريد تصفير قمتها ومستوياتها:", build_edit_tokens_keyboard())
 
 
 # --- Helper functions ensure proper operation ---
@@ -452,65 +747,726 @@ def format_price(price) -> str:
         return str(price)
 
 
-def build_market_context(token, state, pool_info) -> str:
-    return "📊 سوق aktuell"
+TONAPI_BASE_URL = os.getenv("TONAPI_BASE_URL", "https://tonapi.io/v2")
 
 
-def format_sharp_drop_analysis(sharp_analysis) -> str:
-    return "📉 تحليل الهبوط"
+def _safe_get_pool_info(contract: str) -> dict:
+    """Fetch price + top-pool info from GeckoTerminal. NEVER raises.
 
+    Returns a dict that may contain: priceUsd / price, liquidity_usd,
+    address (pool contract), dex_id, dex_name, volume_usd_24h,
+    price_change_24h. Returns {} when nothing could be fetched.
+    """
+    info = {}
+    if not contract:
+        return info
 
-def format_holder_risk_summary(holder_summary) -> str:
-    return "👥 ملخص الحاملين"
-
-
-def evaluate_tiered_levels(token, state, price, now, pool_info=None):
-    return False
-
-
-# ✅ Properly defined placeholder functions that were previously missing
-
-def build_levels_compact(token, state, price) -> str:
-    """Build compact levels display - safe fallback that doesn't crash."""
     try:
-        # Try to get level info from state
-        liquidity = _safe_float(state.get("last_liquidity_usd"))
-        pool = state.get("pool")
-        dex = _safe_float(state.get("last_dex_name", 0)) if False else "Unknown"
-        # Return a safe basic message
-        return f"سيولة: {liquidity} | حوض: {pool or 'N/A'}"
-    except Exception:
-        return "المستويات: данные unavailable"
+        # 1) Token level: authoritative USD price (+ total reserve as liquidity fallback)
+        resp = requests.get(
+            f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}",
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or {}
+            attrs = data.get("attributes") or {}
+            price = _safe_float(attrs.get("price_usd"), None)
+            if price is None:
+                price = _safe_float(attrs.get("price"), None)
+            if price is not None:
+                info["priceUsd"] = price
+                info["price"] = price
+            reserve = _safe_float(attrs.get("total_reserve_in_usd"), None)
+            if reserve is not None:
+                info["liquidity_usd"] = reserve
+    except Exception as e:
+        logger.warning("_safe_get_pool_info token fetch failed for %s: %s", contract, e)
+
+    try:
+        # 2) Top pool: address, real liquidity, dex, 24h volume/change
+        resp = requests.get(
+            f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}/pools",
+            params={"page": 1},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            pools = (resp.json() or {}).get("data") or []
+            if isinstance(pools, list) and pools:
+                top = pools[0] or {}
+                attrs = top.get("attributes") or {}
+                rel = top.get("relationships") or {}
+
+                pool_addr = attrs.get("address")
+                if pool_addr:
+                    info["address"] = pool_addr
+
+                reserve = _safe_float(attrs.get("reserve_in_usd"), None)
+                if reserve is not None:
+                    info["liquidity_usd"] = reserve
+
+                dex_id = ((rel.get("dex") or {}).get("data") or {}).get("id")
+                if dex_id:
+                    info["dex_id"] = dex_id
+                    info["dex_name"] = _normalize_dex_name(dex_id)
+
+                # Our token may be the base or the quote side of the pool
+                if "priceUsd" not in info:
+                    base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
+                    if base_id.endswith(contract):
+                        pool_price = _safe_float(attrs.get("base_token_price_usd"), None)
+                    else:
+                        pool_price = _safe_float(attrs.get("quote_token_price_usd"), None)
+                    if pool_price is not None:
+                        info["priceUsd"] = pool_price
+                        info["price"] = pool_price
+
+                vol24 = _safe_float((attrs.get("volume_usd") or {}).get("h24"), None)
+                if vol24 is not None:
+                    info["volume_usd_24h"] = vol24
+                chg24 = _safe_float((attrs.get("price_change_percentage") or {}).get("h24"), None)
+                if chg24 is not None:
+                    info["price_change_24h"] = chg24
+    except Exception as e:
+        logger.warning("_safe_get_pool_info pools fetch failed for %s: %s", contract, e)
+
+    return info
 
 
 def fetch_holder_risk_summary(contract: str) -> dict:
-    """Placeholder - replace with your actual implementation."""
-    return {}
+    """Fetch holder-concentration data from TonAPI. NEVER raises.
+
+    Uses /v2/jettons/{contract} (holders_count, total_supply) plus
+    /v2/jettons/{contract}/holders (top balances by size). Set TONAPI_API_KEY
+    in the environment for higher rate limits (optional — works without it).
+    """
+    summary = {}
+    if not contract:
+        return summary
+    headers = {}
+    api_key = os.getenv("TONAPI_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        resp = requests.get(f"{TONAPI_BASE_URL}/jettons/{contract}", headers=headers, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            jetton = data.get("jetton") or data.get("data") or {}
+            holders_count = _safe_float(jetton.get("holders_count"), None)
+            if holders_count is not None:
+                summary["holders_count"] = int(holders_count)
+            total_supply = _safe_float(jetton.get("total_supply"), None)
+            if total_supply:
+                summary["total_supply"] = total_supply
+            decimals = _safe_float(jetton.get("decimals"), None)
+            if decimals is not None:
+                summary["decimals"] = int(decimals)
+    except Exception as e:
+        logger.warning("fetch_holder_risk_summary metadata failed for %s: %s", contract, e)
+
+    try:
+        resp = requests.get(
+            f"{TONAPI_BASE_URL}/jettons/{contract}/holders",
+            params={"limit": 20, "sort_by": "balance"},
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            balances = data.get("balances")
+            if balances is None and isinstance(data.get("data"), dict):
+                balances = data["data"].get("balances")
+            balances = balances or []
+            amounts = []
+            for entry in balances[:20]:
+                if not isinstance(entry, dict):
+                    continue
+                value = _safe_float(entry.get("balance"), None)
+                if value is not None and value > 0:
+                    amounts.append(value)
+            if amounts:
+                summary["top_holders_sampled"] = len(amounts)
+                total_supply = summary.get("total_supply") or 0
+                if total_supply > 0:
+                    # Share of TOTAL SUPPLY (same raw units on both sides)
+                    summary["top1_pct"] = round(amounts[0] / total_supply * 100.0, 3)
+                    summary["top10_pct"] = round(sum(amounts[:10]) / total_supply * 100.0, 3)
+                    summary["top20_pct"] = round(sum(amounts[:20]) / total_supply * 100.0, 3)
+    except Exception as e:
+        logger.warning("fetch_holder_risk_summary holders failed for %s: %s", contract, e)
+
+    # Concentration risk flag (only when supply-based percentages are known)
+    top1 = summary.get("top1_pct")
+    top10 = summary.get("top10_pct")
+    if top10 is not None:
+        if (top1 or 0) >= 30 or top10 >= 70:
+            summary["risk"] = "مرتفع 🔴"
+        elif (top1 or 0) >= 15 or top10 >= 50:
+            summary["risk"] = "متوسط 🟡"
+        else:
+            summary["risk"] = "منخفض 🟢"
+    return summary
+
+
+def _safe_fetch_holder_summary(contract: str) -> dict:
+    """Safe wrapper around fetch_holder_risk_summary — always returns a dict."""
+    try:
+        return fetch_holder_risk_summary(contract) or {}
+    except Exception as e:
+        logger.warning("_safe_fetch_holder_summary failed for %s: %s", contract, e)
+        return {}
+
+
+# ============ Alert message builders (HTML) ============
+
+def build_market_context(token, state, pool_info) -> str:
+    """Compact market snapshot used inside alert messages."""
+    lines = []
+    pool_info = pool_info or {}
+    state = state or {}
+    price = _safe_float(pool_info.get("priceUsd"), None)
+    if price is None:
+        price = _safe_float(pool_info.get("price"), None)
+    if price:
+        lines.append(f"💰 السعر: <code>{price}</code>")
+    liquidity = _safe_float(pool_info.get("liquidity_usd"))
+    if liquidity > 0:
+        note = " ⚠️ منخفضة" if liquidity < float(MIN_LIQUIDITY_USD_DEFAULT or 0) else ""
+        lines.append(f"💧 السيولة: ${liquidity:,.0f}{note}")
+    volume = _safe_float(pool_info.get("volume_usd_24h"))
+    if volume > 0:
+        lines.append(f"📊 حجم 24س: ${volume:,.0f}")
+    change = pool_info.get("price_change_24h")
+    if change is not None:
+        lines.append(f"📈 تغيّر 24س: {change:+.2f}%")
+    dex_name = str(pool_info.get("dex_name") or "غير معروف")
+    pool_addr = str(pool_info.get("address") or "N/A")
+    lines.append(f"🏦 {html.escape(dex_name)} | حوض: <code>{pool_addr[:20]}</code>")
+    peak = _safe_float(state.get("peak_price"))
+    if peak > 0 and price:
+        drop = (peak - price) / peak * 100.0
+        lines.append(f"🏔 القمة: <code>{peak}</code> (-{drop:.2f}%)")
+    return "\n".join(lines)
+
+
+def format_sharp_drop_analysis(sharp_analysis) -> str:
+    """Human-readable lines for the sharp-drop alert."""
+    sharp_analysis = sharp_analysis or {}
+    drop = _safe_float(sharp_analysis.get("drop_from_peak"))
+    lines = [f"📉 تراجع حاد <b>{drop:.2f}%</b> من القمة"]
+    peak = _safe_float(sharp_analysis.get("peak"))
+    price = _safe_float(sharp_analysis.get("price"))
+    if peak > 0 and price > 0:
+        lines.append(f"القمة: <code>{peak}</code> ← الآن: <code>{price}</code>")
+    liquidity = _safe_float(sharp_analysis.get("liquidity_usd"))
+    if liquidity > 0:
+        lines.append(f"💧 السيولة وقت الفحص: ${liquidity:,.0f}")
+    lines.append("⚠️ تحقق من الحجم والسيولة قبل أي قرار")
+    return "\n".join(lines)
+
+
+def format_holder_risk_summary(holder_summary) -> str:
+    """Format the holder-concentration dict for alert messages (HTML)."""
+    if not holder_summary:
+        return "👥 بيانات الملاك: غير متاح حالياً"
+    lines = []
+    holders_count = holder_summary.get("holders_count")
+    if holders_count:
+        lines.append(f"👥 عدد الملاك: <b>{holders_count}</b>")
+    top1 = holder_summary.get("top1_pct")
+    if top1 is not None:
+        lines.append(f"🐋 أكبر محفظة: {top1:.2f}%")
+    top10 = holder_summary.get("top10_pct")
+    if top10 is not None:
+        lines.append(f"🐳 أعلى 10 محافظ: {top10:.2f}%")
+    risk = holder_summary.get("risk")
+    if risk:
+        lines.append(f"🧭 تركّز الملاك: <b>{risk}</b>")
+    return "\n".join(lines) if lines else "👥 بيانات الملاك: غير متاح حالياً"
+
+
+def build_levels_compact(token, state, price) -> str:
+    """Compact view of the active levels (HTML-safe numbers only)."""
+    state = state or {}
+    parts = []
+    side = state.get("last_trade_side")
+    ref = _safe_float(state.get("buy_ref"))
+    sell_price = _safe_float(state.get("sell_price"))
+
+    if side == "SELL" and sell_price > 0:
+        parts.append(f"🔴 بيع عند <code>{sell_price}</code>")
+        pct = float(POST_SELL_PULLBACK_PCT_DEFAULT or 3.0)
+        parts.append(f"🔁 إعادة شراء ≤ <code>{sell_price * (1 - pct / 100.0)}</code>")
+    if ref > 0:
+        parts.append(f"🟢 مرجع شراء <code>{ref}</code>")
+        for tier in (state.get("sell_tiers") or [])[:6]:
+            if not isinstance(tier, dict):
+                continue
+            mark = "✅" if tier.get("done") else "⏳"
+            parts.append(
+                f"{mark} {_safe_float(tier.get('pct')):g}%→<code>{_safe_float(tier.get('price'))}</code>"
+            )
+    peak = _safe_float(state.get("peak_price"))
+    if peak > 0:
+        parts.append(f"🏔 قمة <code>{peak}</code>")
+    if price and ref > 0:
+        change = (price - ref) / ref * 100.0
+        parts.append(f"📈 {change:+.2f}% من المرجع")
+    if state.get("trail_active"):
+        parts.append("🐘 تراجع بعد الربح: مفعّل")
+    return " | ".join(parts) if parts else "— لا توجد مستويات محددة —"
+
+
+# ============ Tiered levels / trade state ============
+
+def _generate_sell_tiers(ref: float) -> list:
+    """Build the sequential sell-tier ladder above a buy reference."""
+    tiers = []
+    for pct in (SELL_TIER_PCTS_DEFAULT or [5.0, 10.0, 20.0, 30.0]):
+        pct = float(pct)
+        tiers.append({
+            "pct": pct,
+            "price": ref * (1.0 + pct / 100.0),
+            "done": False,
+            "done_ts": 0,
+        })
+    return tiers
+
+
+def _level_cooldown_ok(state: dict, now: int) -> bool:
+    period = int(TIER_COOLDOWN_PERIOD or 600)
+    return (now - _safe_float(state.get("levels_alert_ts"))) > period
+
+
+def _mark_level_alert(state: dict, now: int) -> None:
+    state["levels_alert_ts"] = int(now)
+
+
+def _apply_buy(token: dict, price: float) -> dict:
+    """Record a buy reference and (re)arm the sell-tier ladder."""
+    name = token.get("name") or "UNKNOWN"
+    st = ensure_state(name)
+    st["buy_ref"] = float(price)
+    st["buy_ref_ts"] = int(time.time())
+    st["last_trade_side"] = "BUY"
+    st.pop("sell_price", None)
+    st.pop("sell_ts", None)
+    st["trail_active"] = False
+    st["trail_peak"] = 0.0
+    st["sell_tiers"] = _generate_sell_tiers(float(price))
+    save_state(monitoring_state)
+    return st
+
+
+def _apply_sell(token: dict, price: float) -> dict:
+    """Record a sell execution and arm the post-sell pullback watch."""
+    name = token.get("name") or "UNKNOWN"
+    st = ensure_state(name)
+    st["last_trade_side"] = "SELL"
+    st["sell_price"] = float(price)
+    st["sell_ts"] = int(time.time())
+    st["trail_active"] = False
+    st["trail_peak"] = 0.0
+    save_state(monitoring_state)
+    return st
+
+
+def evaluate_tiered_levels(token, state, price, now, pool_info=None) -> bool:
+    """Evaluate tiered sell levels, buy-dip, trailing-profit and post-sell
+    pullback alerts. Sends at most one alert per TIER_COOLDOWN_PERIOD.
+
+    All progress is stored inside `state` (persisted by check_token).
+    Returns True when an alert was sent.
+    """
+    if not price or price <= 0:
+        return False
+    name = token.get("name") or "UNKNOWN"
+    safe_name = html.escape(name)
+    ref = _safe_float(state.get("buy_ref"))
+    side = state.get("last_trade_side")
+    sent = False
+
+    def _alert(title: str, body: str) -> bool:
+        nonlocal sent
+        if not _level_cooldown_ok(state, now):
+            return False
+        msg = (
+            f"{title}\n\n{body}\n\n"
+            f"📐 المستويات: {build_levels_compact(token, state, price)}"
+        )
+        if send_telegram(msg):
+            _mark_level_alert(state, now)
+            sent = True
+            return True
+        return False
+
+    # ---------- After a recorded SELL: wait for pullback to re-entry ----------
+    if side == "SELL":
+        sell_price = _safe_float(state.get("sell_price"))
+        if sell_price > 0:
+            pct = float(POST_SELL_PULLBACK_PCT_DEFAULT or 3.0)
+            trigger = sell_price * (1.0 - pct / 100.0)
+            if price <= trigger:
+                _alert(
+                    f"🔁 <b>تراجع بعد البيع - {safe_name}</b>",
+                    f"سعر البيع: <code>{sell_price}</code> | الآن: <code>{price}</code>\n"
+                    f"نقطة إعادة الشراء المتوقعة: ≤ <code>{trigger}</code> "
+                    f"(تراجع {pct:g}% من سعر البيع)",
+                )
+        return sent
+
+    # ---------- Buy side (or plain reference monitoring) ----------
+    if ref <= 0:
+        return False
+
+    # Arm / track the trailing "retreat after profit" watch.
+    arm_pct = float(PULLBACK_AFTER_PROFIT_PCT_DEFAULT or 10.0)
+    if price >= ref * (1.0 + arm_pct / 100.0):
+        state["trail_active"] = True
+    if state.get("trail_active"):
+        trail_peak = max(_safe_float(state.get("trail_peak")), price)
+        state["trail_peak"] = trail_peak
+        retreat_pct = float(TRAILING_PULLBACK_PCT_DEFAULT or 4.0)
+        if trail_peak > ref and price <= trail_peak * (1.0 - retreat_pct / 100.0):
+            profit_pct = (trail_peak - ref) / ref * 100.0
+            if _alert(
+                f"🏔 <b>تراجع بعد الربح - {safe_name}</b>",
+                f"قمة الربح: <code>{trail_peak}</code> | الآن: <code>{price}</code>\n"
+                f"تراجع {retreat_pct:g}% من القمة بعد ربح {profit_pct:.1f}% من المرجع "
+                f"<code>{ref}</code>",
+            ):
+                state["trail_active"] = False
+                state["trail_peak"] = 0.0
+
+    # Buy-dip alert (price well below the recorded reference).
+    dip_pct = float(BUY_DIP_PCTS_DEFAULT or 5.0)
+    dip_trigger = ref * (1.0 - dip_pct / 100.0)
+    if price <= dip_trigger:
+        below = (ref - price) / ref * 100.0
+        _alert(
+            f"🛒 <b>فرصة شراء عند التراجع - {safe_name}</b>",
+            f"السعر: <code>{price}</code> | مرجع الشراء: <code>{ref}</code>\n"
+            f"تراجع {below:.2f}% عن المرجع (حد التنبيه {dip_pct:g}%)",
+        )
+
+    # Sequential sell tiers above the reference.
+    tiers = state.get("sell_tiers")
+    if not tiers:
+        tiers = _generate_sell_tiers(ref)
+        state["sell_tiers"] = tiers
+    for tier in tiers:
+        if not isinstance(tier, dict) or tier.get("done"):
+            continue
+        tier_price = _safe_float(tier.get("price"))
+        tier_pct = _safe_float(tier.get("pct"))
+        if tier_price > 0 and price >= tier_price:
+            if _alert(
+                f"💸 <b>بيع شريحة {tier_pct:g}% - {safe_name}</b>",
+                f"السعر بلغ <code>{price}</code> ≥ هدف الشريحة <code>{tier_price}</code>\n"
+                f"من مرجع الشراء <code>{ref}</code> — ربح الشريحة {tier_pct:g}%",
+            ):
+                tier["done"] = True
+                tier["done_ts"] = int(now)
+
+    return sent
+
+
+def _build_levels_message(name: str) -> str:
+    """Detailed /levels report for one token (HTML)."""
+    token = _find_token(load_tokens(), name)
+    if not token:
+        return f"❌ لا توجد عملة باسم <b>{html.escape(name or '')}</b>. اكتب /list لعرض العملات."
+    tname = token.get("name") or "UNKNOWN"
+    st = ensure_state(tname)
+    lines = [f"📊 <b>المستويات - {html.escape(tname)}</b>"]
+    contract = str(token.get("contract") or "")
+    if contract:
+        lines.append(f"🔗 العقد: <code>{contract}</code>")
+    target = _safe_float(token.get("target_sell_price"))
+    if target > 0:
+        lines.append(f"🏁 السعر الهدف المحفوظ: <code>{target}</code>")
+
+    side = st.get("last_trade_side")
+    if side == "SELL":
+        lines.append("الحالة: 🔴 بعد البيع (مراقبة التراجع لإعادة شراء)")
+    elif side == "BUY":
+        lines.append("الحالة: 🟢 بعد الشراء (مراقبة شرائح البيع)")
+    else:
+        lines.append("الحالة: ⚪ لا توجد صفقة مسجلة (استخدم /buy أو /setref)")
+
+    ref = _safe_float(st.get("buy_ref"))
+    if ref > 0:
+        lines.append(f"🎯 مرجع الشراء: <code>{ref}</code>")
+    sell_price = _safe_float(st.get("sell_price"))
+    if sell_price > 0:
+        lines.append(f"💸 سعر البيع: <code>{sell_price}</code>")
+
+    tiers = st.get("sell_tiers") or []
+    if tiers:
+        lines.append("📦 شرائح البيع:")
+        for tier in tiers:
+            if not isinstance(tier, dict):
+                continue
+            status = "✅" if tier.get("done") else "⏳"
+            lines.append(
+                f"  {status} {_safe_float(tier.get('pct')):g}% → <code>{_safe_float(tier.get('price'))}</code>"
+            )
+
+    peak = _safe_float(st.get("peak_price"))
+    if peak > 0:
+        lines.append(f"🏔 أعلى قمة مسجلة: <code>{peak}</code>")
+    if st.get("trail_active"):
+        trail_peak = _safe_float(st.get("trail_peak"))
+        lines.append(f"🐘 مراقبة التراجع بعد الربح: مفعّلة (القمة <code>{trail_peak}</code>)")
+    liquidity = _safe_float(st.get("last_liquidity_usd"))
+    if liquidity > 0:
+        lines.append(f"💧 آخر سيولة معروفة: ${liquidity:,.0f}")
+    dex_name = st.get("last_dex_name")
+    if dex_name:
+        lines.append(f"🏦 المصدر: {html.escape(str(dex_name))}")
+
+    price, note = _resolve_trade_price(token)
+    if price:
+        lines.append(f"💱 السعر الحالي: <code>{price}</code> ({note})")
+    else:
+        lines.append(f"💱 السعر الحالي: {note or 'غير متاح'}")
+
+    now = int(time.time())
+    last_alert = _safe_float(st.get("levels_alert_ts"))
+    remaining = int(TIER_COOLDOWN_PERIOD or 600) - int(now - last_alert)
+    if remaining > 0:
+        lines.append(f"⏸ التنبيهات التالية بعد: {remaining} ثانية (مهلة التهدئة)")
+    return "\n".join(lines)
 
 
 def get_top_pool_and_price(contract: str):
-    """Fetch top pool and price from GeckoTerminal with full error handling."""
-    try:
-        url = f"{GECKOTERMINAL_BASE_URL}/networks/{NETWORK}/tokens/{contract}"
-        resp = requests.get(url, timeout=10)
-        if resp.status_code != 200:
-            return None, None
-        data = resp.json()
-        if not data.get("data"):
-            return None, None
-        token_data = data["data"][0]
-        # Get price and liquidity
-        price = _safe_float(token_data.get("priceUsd")) or _safe_float(token_data.get("price"))
-        liquidity = _safe_float(token_data.get("liquidity_usd"))
-        # Get DEX name
-        dex_id = token_data.get("dex_id", "")
-        dex_name = _normalize_dex_name(dex_id)
-        return liquidity, price  # Note: returning price directly, adjust as needed
-    except Exception as e:
-        logger.error(f"get_top_pool_and_price error for {contract}: {e}")
+    """Return (top_pool_address, current_price_usd) — or (None, None).
+
+    Backed by _safe_get_pool_info so it can never raise. The first element is
+    the pool contract address (used by _resolve_trade_price), the second the
+    current USD price of the token.
+    """
+    info = _safe_get_pool_info(contract)
+    if not info:
         return None, None
+    price = info.get("priceUsd")
+    if price is None:
+        price = info.get("price")
+    if not price:
+        return None, None
+    return info.get("address"), price
 
 
-# Alias for backwards compatibility if any code references fetch_holder_risk_summary directly
-# (already defined above as fetch_holder_risk_summary)
+# ============ Free-text / conversation router (registered LAST) ============
+# telebot runs the FIRST matching handler only, so everything registered above
+# keeps priority; this router only sees free text and unknown commands.
 
+@bot.message_handler(func=lambda m: True, content_types=['text'])
+def handle_free_text(message: types.Message):
+    if not is_authorized(message):
+        return
+    chat_id = str(message.chat.id)
+    text = (message.text or "").strip()
+    state = user_states.get(chat_id) or {}
+    step = state.get("step")
+    data = state.get("data") or {}
+
+    # ---- Conversation: add token (contract → name → price → side) ----
+    if step == "add_contract":
+        if not text or len(text) > 200:
+            _reply(message, "❌ العقد غير صالح — أعد الإرسال أو اضغط 🔙 رجوع للقائمة.", BACK_KEYBOARD)
+            return
+        data["contract"] = text
+        state["data"] = data
+        state["step"] = "add_name"
+        user_states[chat_id] = state
+        _reply(message, "🏷️ أرسل <b>اسم العملة</b> (مثال: VICX):", BACK_KEYBOARD)
+        return
+
+    if step == "add_name":
+        if not text or len(text) > 64:
+            _reply(message, "❌ الاسم غير صالح — أعد الإرسال.", BACK_KEYBOARD)
+            return
+        data["name"] = text
+        state["data"] = data
+        state["step"] = "add_price"
+        user_states[chat_id] = state
+        _reply(message, "💰 أرسل <b>السعر الهدف</b> (رقم أكبر من صفر):", BACK_KEYBOARD)
+        return
+
+    if step == "add_price":
+        try:
+            price = float(text.replace(",", "."))
+        except ValueError:
+            _reply(message, "❌ السعر يجب أن يكون رقماً صحيحاً — أعد الإرسال.", BACK_KEYBOARD)
+            return
+        if price <= 0:
+            _reply(message, "❌ السعر يجب أن يكون أكبر من صفر.", BACK_KEYBOARD)
+            return
+        data["target_price"] = price
+        state["data"] = data
+        state["step"] = "add_side"
+        user_states[chat_id] = state
+        _reply(message, "🎯 نوع العملية:", build_side_keyboard())
+        return
+
+    if step == "add_side":
+        if text == SIDE_BUY:
+            data["type"] = "BUY"
+        elif text == SIDE_SELL:
+            data["type"] = "SELL"
+        else:
+            _reply(message, "اختر نوع العملية من الأزرار:", build_side_keyboard())
+            return
+        try:
+            saved = save_conversation_token(data)
+        except Exception as e:
+            logger.error("save_conversation_token failed: %s", e)
+            _reply(message, "❌ حفظ العملة فشل — أعد المحاولة.", MAIN_KEYBOARD)
+            return
+        user_states.pop(chat_id, None)
+        _reply(
+            message,
+            f"✅ تمت إضافة <b>{html.escape(saved.get('name', ''))}</b> — هدف <code>{saved.get('target_price')}</code>.\n\n"
+            + build_tokens_overview_message(),
+            MAIN_KEYBOARD,
+        )
+        return
+
+    # ---- Conversation: edit token ----
+    if step == "edit_pick_token":
+        token = _find_token(load_tokens(), text)
+        if not token:
+            _reply(message, "❌ لا توجد عملة بهذا الاسم — اختر من القائمة:", build_edit_tokens_keyboard())
+            return
+        data["target"] = token.get("name")
+        state["data"] = data
+        state["step"] = "edit_field"
+        user_states[chat_id] = state
+        _reply(message, f"✏️ تعديل <b>{html.escape(token.get('name', ''))}</b> — اختر الحقل:", build_edit_fields_keyboard())
+        return
+
+    if step == "edit_field":
+        if text == EDIT_NAME:
+            data["field"] = "name"
+            state["data"] = data
+            state["step"] = "edit_value"
+            user_states[chat_id] = state
+            _reply(message, "🏷️ أرسل <b>الاسم الجديد</b>:", BACK_KEYBOARD)
+        elif text == EDIT_PRICE:
+            data["field"] = "target_sell_price"
+            state["data"] = data
+            state["step"] = "edit_value"
+            user_states[chat_id] = state
+            _reply(message, "🎯 أرسل <b>السعر الهدف الجديد</b>:", BACK_KEYBOARD)
+        elif text == EDIT_SIDE:
+            state["step"] = "edit_side"
+            user_states[chat_id] = state
+            _reply(message, "🔄 اختر نوع العملية:", build_side_keyboard())
+        else:
+            _reply(message, "اختر حقلًا من الأزرار:", build_edit_fields_keyboard())
+        return
+
+    if step == "edit_side":
+        if text == SIDE_BUY:
+            value = "BUY"
+        elif text == SIDE_SELL:
+            value = "SELL"
+        else:
+            _reply(message, "اختر نوع العملية من الأزرار:", build_side_keyboard())
+            return
+        updated = update_existing_token(data.get("target"), "side", value)
+        user_states.pop(chat_id, None)
+        if not updated:
+            _reply(message, "❌ لم يتم العثور على العملة.", MAIN_KEYBOARD)
+            return
+        _reply(message, f"✅ تم تحديث نوع العملية لـ <b>{html.escape(updated.get('name', ''))}</b> → <b>{value}</b>.", MAIN_KEYBOARD)
+        return
+
+    if step == "edit_value":
+        field = data.get("field")
+        target = data.get("target")
+        if field == "name":
+            value = text
+        else:
+            try:
+                value = float(text.replace(",", "."))
+            except ValueError:
+                _reply(message, "❌ الرقم غير صالح — أعد الإرسال.", BACK_KEYBOARD)
+                return
+            if value <= 0:
+                _reply(message, "❌ الرقم يجب أن يكون أكبر من صفر.", BACK_KEYBOARD)
+                return
+        updated = update_existing_token(target, field, value)
+        user_states.pop(chat_id, None)
+        if not updated:
+            _reply(message, "❌ لم يتم العثور على العملة.", MAIN_KEYBOARD)
+            return
+        _reply(message, f"✅ تم تحديث <b>{html.escape(updated.get('name', ''))}</b> بنجاح.", MAIN_KEYBOARD)
+        return
+
+    # ---- Conversation: quick buy/sell (market price) ----
+    if step == "trade_pick_token":
+        token = _find_token(load_tokens(), text)
+        if not token:
+            _reply(message, "❌ لا توجد عملة بهذا الاسم — اختر من القائمة:", build_edit_tokens_keyboard())
+            return
+        data["target"] = token.get("name")
+        state["data"] = data
+        state["step"] = "trade_side"
+        user_states[chat_id] = state
+        _reply(message, f"🎯 <b>{html.escape(token.get('name', ''))}</b> — اختر العملية:", build_side_keyboard())
+        return
+
+    if step == "trade_side":
+        if text not in (SIDE_BUY, SIDE_SELL):
+            _reply(message, "اختر العملية من الأزرار:", build_side_keyboard())
+            return
+        token = _find_token(load_tokens(), data.get("target") or "")
+        if not token:
+            user_states.pop(chat_id, None)
+            _reply(message, "❌ لم يتم العثور على العملة.", MAIN_KEYBOARD)
+            return
+        price, note = _resolve_trade_price(token)
+        if price is None:
+            user_states.pop(chat_id, None)
+            _reply(message, note or "❌ تعذر جلب السعر الحالي.", MAIN_KEYBOARD)
+            return
+        if text == SIDE_BUY:
+            st = _apply_buy(token, price)
+            result = (
+                f"🟢 <b>تم تسجيل شراء</b> {html.escape(token.get('name', ''))} عند <code>{price}</code> ({note})\n"
+                f"📦 شرائح البيع المُفعّلة: {len(st.get('sell_tiers') or [])}"
+            )
+        else:
+            _apply_sell(token, price)
+            result = (
+                f"🔴 <b>تم تسجيل بيع</b> {html.escape(token.get('name', ''))} عند <code>{price}</code> ({note})"
+            )
+        user_states.pop(chat_id, None)
+        result += f"\n\n📐 {build_levels_compact(token, ensure_state(token.get('name')), price)}"
+        _reply(message, result, MAIN_KEYBOARD)
+        return
+
+    # ---- Conversation: reset peak + levels ----
+    if step == "reset_pick_token":
+        token = _find_token(load_tokens(), text)
+        if not token:
+            _reply(message, "❌ لا توجد عملة بهذا الاسم — اختر من القائمة:", build_edit_tokens_keyboard())
+            return
+        canonical = token.get("name") or text
+        st = ensure_state(canonical)
+        st["peak_price"] = 0.0
+        for key in _LEVEL_STATE_KEYS:
+            st.pop(key, None)
+        st.pop("last_sharp_drop_alert_ts", None)
+        save_state(monitoring_state)
+        user_states.pop(chat_id, None)
+        _reply(message, f"🔄 تمت إعادة تصفير القمة والمستويات لـ <b>{html.escape(canonical)}</b>.", MAIN_KEYBOARD)
+        return
+
+    # ---- Nothing matched ----
+    if text.startswith("/"):
+        _reply(message, "❓ أمر غير معروف — اكتب /help لعرض قائمة الأوامر.", MAIN_KEYBOARD)
+    else:
+        _reply(message, "استخدم الأزرار بالأسفل أو اكتب /help لعرض الأوامر.", MAIN_KEYBOARD)

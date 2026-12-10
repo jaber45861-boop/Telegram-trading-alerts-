@@ -3,6 +3,9 @@ import os
 from typing import Dict, List, Any
 from config import STORAGE_FILE, DEFAULT_TOKENS
 
+# Monitoring-state file (overridable via env — e.g. /tmp on serverless platforms)
+STATE_FILE = os.getenv("STATE_FILE", "state.json")
+
 
 def load_tokens() -> List[Dict[str, Any]]:
     """Load monitored tokens from JSON file. If file doesn't exist, create it with defaults."""
@@ -38,7 +41,7 @@ def save_tokens(tokens: List[Dict[str, Any]]) -> bool:
 
 def load_state() -> Dict[str, Dict[str, Any]]:
     """Load monitoring state (peak_price, last_alert_time, pool) from JSON file."""
-    state_file = "state.json"
+    state_file = STATE_FILE
     if not os.path.exists(state_file):
         return {}
 
@@ -52,7 +55,7 @@ def load_state() -> Dict[str, Dict[str, Any]]:
 
 def save_state(state: Dict[str, Dict[str, Any]]) -> bool:
     """Save monitoring state to JSON file using atomic write."""
-    state_file = "state.json"
+    state_file = STATE_FILE
     try:
         tmp_path = state_file + ".tmp"
         with open(tmp_path, 'w', encoding='utf-8') as f:
