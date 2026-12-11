@@ -76,7 +76,7 @@ python bot.py
 | `TON_VERIFY_WALLET` / `TON_VERIFY_WALLETS` | محفظة أو حتى 5 محافظ بفواصل |
 | `TON_VERIFY_TIMEOUT` | مهلة الطلب بالثواني (افتراضي 4) |
 | `TON_VERIFY_CACHE_TTL` / `TON_VERIFY_STALE_TTL` | كاش الرد / سماحية النسخة القديمة (300 / 3600) |
-| `TON_VERIFY_MAX_FAILURES` / `TON_VERIFY_COOLDOWN` | قاطع الدائرة (3 / 600) |
+| `TON_VERIFY_MAX_FAILURES` / `TON_VERIFY_COOLDOWN` | قاطع الدائرة (3 / 600) | 
 | `TON_VERIFY_ALLOW_HTTP` | `1` للتطوير المحلي فقط |
 
 ### الاختبارات
