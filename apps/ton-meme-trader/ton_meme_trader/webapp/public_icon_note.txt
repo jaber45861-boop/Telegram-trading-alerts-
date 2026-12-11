@@ -1,0 +1,1 @@
+ضع أيقونة PNG مربعة 180x180 باسم icon-180.png في مجلد webapp/public قبل النشر، ثم حدّث iconUrl في tonconnect-manifest.json.

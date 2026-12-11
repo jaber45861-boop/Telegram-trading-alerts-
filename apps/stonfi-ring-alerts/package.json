@@ -1,0 +1,23 @@
+{
+  "name": "stonfi-ring-alerts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "24/7 real-time critical price alerting for TON tokens from STON.fi with phone ringtone alerts",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.mjs",
+    "lint": "node --check api/_lib/stonfi.js && node --check api/_lib/notify.js && node --check api/_lib/alerts.js && node --check api/_lib/storage.js"
+  },
+  "dependencies": {
+    "web-push": "^3.6.7"
+  },
+  "devDependencies": {
+    "vite": "^5.4.10"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true
+  }
+}

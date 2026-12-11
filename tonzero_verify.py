@@ -1,321 +1,729 @@
-"""tonzero_verify — linked-wallet safety/status check client (isolated).
+"""عميل "شهادة تحقق المحفظة" للبوت — وحدة معزولة، stdlib فقط، قابلة للإيقاف.
 
-Design rules (hard requirements):
-  * NEVER raises: every public function catches its own exceptions and
-    degrades to a structured "unknown" result, so the bot's monitoring
-    loop, alerts and commands can never be disabled by this module.
-  * NEVER logs or reports TON_VERIFY_SECRET (bearer token only travels
-    in the Authorization header; it never appears in messages or logs).
-  * Reads all configuration from the environment at CALL time (not at
-    import time), so tests and runtime changes never require a reload.
-  * No absolute "clean/acquittal" verdict: an unqualified clean statement
-    is only produced when the service explicitly marks the source as a
-    trusted AML source (``trusted=true`` or the source name is listed in
-    TRUSTED_AML_SOURCES). Otherwise the report says "no risk signals
-    visible" and clearly states it is NOT an acquittal.
+الفكرة: البوت لا يخمّن ولا يستنتج براءة محفظة. يطلب شهادة من خدمة `/api/verify`
+التي تُصدر حكماً صريحاً مع سجل مصادر. إن لم تتوفر الخدمة أو لم يكن الفحص مكتملاً
+فالحكم ``unknown`` — ولا يُفسَّر ذلك أبداً على أنه أمان.
 
-Environment (feature is OFF unless TON_VERIFY_ENABLED is truthy):
-  TON_VERIFY_ENABLED    "1" / "true" / "yes" / "on" → enable the feature
-  TON_VERIFY_URL        service endpoint, e.g. https://verify.example/api/wallet
-                        • may contain the literal {wallet} placeholder, which
-                          is replaced per wallet; otherwise the wallet is sent
-                          as the ``wallet`` query parameter.
-  TON_VERIFY_SECRET     optional bearer token → Authorization: Bearer <secret>
-  TON_VERIFY_WALLET     single wallet address, and/or
-  TON_VERIFY_WALLETS    comma-separated wallet list (both may be set; the
-                        combined unique list is checked, capped at 10)
+ضمانات التصميم:
+  * ``check()`` لا يرفع استثناءً أبداً، ولا يحجب دورة المراقبة أكثر من المهلة.
+  * كل نتيجة تحمل ``sources`` (اسم + رابط + وقت الجلب)؛ ورد بلا مصادر يُرفض.
+  * ``clean`` لا يُقبل إن كان الرد نفسه يعلن فحوصاً ناقصة (تناقض → مرفوض).
+  * قاطع دائرة + كاش TTL + خدمة نسخة قديمة عند تعطّل الخدمة (stale).
+  * لا يُسجَّل العنوان كاملاً ولا السر في أي سجل.
 
-Assumed response shape — the parser is tolerant of common aliases:
-  {"wallet": "EQ...", "verdict": "clean|risk|unknown", "source": "...",
-   "trusted": true, "risk_score": 12, "details": "..."}
-  aliases accepted: status|result|risk_level → verdict
-                    provider|aml_source     → source
-                    score                   → risk_score
-                    message|reason          → details
-  A JSON array is accepted too (first object is used).
+الاستخدام:
+    from tonzero_verify import WalletVerifyClient
+    client = WalletVerifyClient.from_env()
+    verdict = client.check("EQ...")
+    print(verdict.format_line())
 """
 
-import html
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
 import logging
 import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Callable, Mapping, Optional, Sequence
 
-import requests
+SCHEMA = "tonverify/v1"
+VERDICTS = frozenset({"clean", "caution", "high_risk", "unknown"})
+STATUSES = frozenset({"ok", "warn", "fail", "unavailable"})
+MANDATORY_CHECKS = frozenset({"address", "account", "jetton_verification"})
 
-logger = logging.getLogger("tonzero_verify")
-
-# Single short timeout: a slow service must never stall the bot.
-TIMEOUT = 5.0
-MAX_WALLETS = 10
-
-# Sources we are willing to call "trusted AML" for an unqualified clean
-# verdict. Everything else → "no risk signals visible, not an acquittal".
-TRUSTED_AML_SOURCES = {
-    "tonzero",
-    "tonzero_verify",
-    "tonzero-verify",
-    "tonzero aml",
-    "chainalysis",
-    "trm",
-    "trm labs",
-    "elliptic",
-    "scorechain",
+VERDICT_LABELS = {
+    "clean": "لا ملاحظات",
+    "caution": "ملاحظات",
+    "high_risk": "مخاطر",
+    "unknown": "غير مُتحقَّق",
 }
 
+REASON_LABELS = {
+    "disabled": "الميزة متوقفة (TON_VERIFY_ENABLED غير مفعّل)",
+    "not_configured": "لم يُضبط عنوان الخدمة أو السر",
+    "invalid_address": "العنوان غير صالح (TEP-64)",
+    "timeout": "انتهت مهلة الرد",
+    "network_error": "تعذر الاتصال بخدمة التحقق",
+    "unauthorized": "رفضت الخدمة المصادقة",
+    "rate_limited": "حد الطلبات في الخدمة",
+    "provider_error": "خطأ من الخدمة",
+    "circuit_open": "الخدمة معطّلة مؤقتاً بعد إخفاقات متتالية",
+    "unverified_response": "رد بلا مصدر موثوق — رُفض",
+    "schema_mismatch": "إصدار رد غير معروف — رُفض",
+    "address_mismatch": "الرد يخص عنواناً آخر — رُفض",
+    "inconsistent_clean": "رد متناقض (نظيف مع فحوص ناقصة) — رُفض",
+    "missing_source": "رد بلا سجل مصدر — رُفض",
+    "malformed_response": "رد غير صالح البنية — رُفض",
+    "internal_error": "خطأ داخلي في خدمة التحقق",
+    # معرّفات الفحوص تظهر أيضاً كسبب نقص
+    "aml": "فحص AML غير متاح (لا مزوّد مُهيَّأ)",
+    "account": "بيانات الحساب على السلسلة غير متاحة",
+    "jetton_verification": "تصنيف العملات المحمولة غير متاح",
+    "address": "تعذر التحقق من العنوان",
+}
 
-def _truthy(value) -> bool:
-    return str(value or "").strip().lower() in {"1", "true", "yes", "on", "enabled"}
+Transport = Callable[[str, Mapping[str, str], float], "tuple[Optional[int], Optional[bytes], Optional[str]]"]
 
+_LOG = logging.getLogger(__name__)
 
-def _cfg() -> dict:
-    """Read TON_VERIFY_* env vars at call time. Never raises."""
-    try:
-        raw_single = (os.getenv("TON_VERIFY_WALLET") or "").strip()
-        raw_multi = (os.getenv("TON_VERIFY_WALLETS") or "").strip()
-        wallets = []
-        for part in (raw_single + "," + raw_multi).split(","):
-            w = part.strip()
-            if w and w not in wallets:
-                wallets.append(w)
-        return {
-            "enabled": _truthy(os.getenv("TON_VERIFY_ENABLED")),
-            "url": (os.getenv("TON_VERIFY_URL") or "").strip(),
-            "secret": (os.getenv("TON_VERIFY_SECRET") or "").strip(),
-            "wallets": wallets[:MAX_WALLETS],
-        }
-    except Exception:
-        return {"enabled": False, "url": "", "secret": "", "wallets": []}
-
-
-def is_enabled() -> bool:
-    """True only when TON_VERIFY_ENABLED is truthy (config errors surface
-    later, in check(), so /verify can show the user what is missing)."""
-    try:
-        return bool(_cfg()["enabled"])
-    except Exception:
-        return False
-
-
-def _pick(data: dict, *keys, default=None):
-    for k in keys:
-        if k in data and data[k] is not None:
-            return data[k]
-    return default
+_RAW_RE = re.compile(r"^(-?\d{1,3}):([0-9a-fA-F]{64})$")
+_HEX_RE = re.compile(r"^0x([0-9a-fA-F]{64})$")
+_FRIENDLY_RE = re.compile(r"^[A-Za-z0-9_-]{48}$")
 
 
-def _num(value):
-    try:
-        if value is None or value == "":
-            return None
-        return float(value)
-    except (TypeError, ValueError):
+# --------------------------------------------------------------------------- #
+# TEP-64
+# --------------------------------------------------------------------------- #
+
+def _crc16_xmodem(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def normalize_ton_address(value: object) -> Optional[str]:
+    """يعيد العنوان بصيغته الخام ``workchain:hex`` أو ``None`` إن كان غير صالح.
+
+    يقبل الصيغة الخام وصيغة ``0x`` والعنوان الودّي 48 حرفاً بشرط سلامة
+    checksum (TEP-64). هذا يمنع إرسال عنوان تالف إلى الخدمة أصلاً.
+    """
+    text = str(value or "").strip()
+    if not text or len(text) > 80:
         return None
 
+    raw = _RAW_RE.match(text)
+    if raw:
+        workchain = int(raw.group(1))
+        if workchain < -128 or workchain > 127:
+            return None
+        return f"{workchain}:{raw.group(2).lower()}"
 
-def _normalize_verdict(raw) -> str:
-    """Map free-form service verdicts to clean | risk | unknown.
+    hexa = _HEX_RE.match(text)
+    if hexa:
+        return f"0:{hexa.group(1).lower()}"
 
-    Anything ambiguous (medium, pending, N/A, ...) → unknown — conservative
-    by design: we never upgrade uncertainty into a clean statement.
-    """
-    s = str(raw or "").strip().lower()
-    if s in {"clean", "ok", "safe", "clear", "low", "pass", "no_risk", "no risk"}:
-        return "clean"
-    if s in {
-        "risk", "risky", "suspicious", "high", "flagged", "danger",
-        "unsafe", "fail", "failed", "blacklist", "sanctioned", "blocked",
-    }:
-        return "risk"
-    return "unknown"
-
-
-def _new_result(wallet: str) -> dict:
-    return {
-        "wallet": wallet,
-        "ok": False,
-        "verdict": "unknown",
-        "trusted": False,
-        "source": "",
-        "risk_score": None,
-        "details": "",
-        "error": None,
-        "http_status": None,
-    }
-
-
-def verify_wallet(wallet: str, cfg: dict = None) -> dict:
-    """Check ONE wallet against the service. Returns a structured result.
-
-    Never raises: timeout, DNS failure, bad JSON, bad config — all become
-    ``verdict="unknown"`` with a short Arabic ``error`` field.
-    """
-    out = _new_result(wallet or "")
+    if not _FRIENDLY_RE.match(text):
+        return None
     try:
-        cfg = cfg or _cfg()
-        if not cfg["url"]:
-            out["error"] = "TON_VERIFY_URL غير مضبوط"
-            return out
-        if not wallet:
-            out["error"] = "لا توجد محفظة مربوطة (TON_VERIFY_WALLET / TON_VERIFY_WALLETS)"
-            return out
+        blob = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except Exception:
+        return None
+    if len(blob) != 36:
+        return None
+    if _crc16_xmodem(blob[0:34]) != int.from_bytes(blob[34:36], "big"):
+        return None
+    if (blob[0] & 0x3F) != 0x11:
+        return None
+    workchain = blob[1] - 256 if blob[1] > 127 else blob[1]
+    return f"{workchain}:{blob[2:34].hex()}"
 
-        req_url = cfg["url"]
-        params = None
-        if "{wallet}" in req_url:
-            req_url = req_url.replace("{wallet}", wallet)
+
+def parse_wallet_list(raw: object) -> "tuple[str, ...]":
+    """يحوّل قائمة عناوين مفصولة بفواصل/مسافات إلى عناوين خام صالحة (بحد 5)."""
+    parts = [part for part in re.split(r"[,\s]+", str(raw or "").strip()) if part]
+    out: list[str] = []
+    for part in parts:
+        normalized = normalize_ton_address(part)
+        if normalized and normalized not in out:
+            out.append(normalized)
+    return tuple(out[:5])
+
+
+# --------------------------------------------------------------------------- #
+# نماذج البيانات
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class Source:
+    name: str
+    url: Optional[str] = None
+    fetched_at: Optional[int] = None
+    kind: str = "provider"
+
+    def as_dict(self) -> dict:
+        return {"name": self.name, "url": self.url, "fetched_at": self.fetched_at, "kind": self.kind}
+
+
+@dataclass(frozen=True)
+class Check:
+    id: str
+    status: str
+    source: Optional[Source] = None
+    detail: Mapping[str, object] = field(default_factory=dict)
+
+    @property
+    def flags(self) -> tuple[str, ...]:
+        raw = self.detail.get("flags") if isinstance(self.detail, Mapping) else None
+        if isinstance(raw, (list, tuple)):
+            return tuple(str(item) for item in raw if str(item).strip())
+        reason = self.detail.get("reason") if isinstance(self.detail, Mapping) else None
+        return (str(reason),) if reason else ()
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "status": self.status,
+            "source": self.source.as_dict() if self.source else None,
+            "detail": dict(self.detail or {}),
+        }
+
+
+@dataclass(frozen=True)
+class WalletVerdict:
+    """شهادة محفظة. ``unknown`` يعني "لا نعرف" وليس "آمنة"."""
+
+    address: str
+    verdict: str = "unknown"
+    confidence: str = "none"
+    checks: tuple[Check, ...] = ()
+    missing: tuple[str, ...] = ()
+    coverage: tuple[str, ...] = ()
+    as_of: int = 0
+    stale: bool = False
+    error: Optional[str] = None
+
+    @property
+    def sources(self) -> tuple[Source, ...]:
+        return tuple(check.source for check in self.checks if check.source is not None)
+
+    @property
+    def is_verified(self) -> bool:
+        return self.verdict != "unknown" and not self.stale and self.error is None
+
+    @property
+    def is_clean(self) -> bool:
+        return self.verdict == "clean" and self.is_verified
+
+    def flags(self) -> tuple[str, ...]:
+        out: list[str] = []
+        for check in self.checks:
+            if check.status in {"warn", "fail"}:
+                out.extend(check.flags)
+        if not out and self.error:
+            out.append(self.error)
+        return tuple(dict.fromkeys(out))
+
+    def as_dict(self) -> dict:
+        return {
+            "address": self.address,
+            "verdict": self.verdict,
+            "confidence": self.confidence,
+            "checks": [check.as_dict() for check in self.checks],
+            "missing": list(self.missing),
+            "coverage": list(self.coverage),
+            "as_of": self.as_of,
+            "stale": self.stale,
+            "error": self.error,
+        }
+
+    # ---------------------------------------------------------------- عرض
+    def _age(self, now: Optional[int] = None) -> str:
+        if not self.as_of:
+            return "وقت غير معروف"
+        reference = int(now if now is not None else time.time())
+        seconds = max(0, reference - int(self.as_of))
+        if seconds < 60:
+            return f"قبل {seconds} ث"
+        if seconds < 3600:
+            return f"قبل {seconds // 60} د"
+        if seconds < 86400:
+            return f"قبل {seconds // 3600} س"
+        return f"قبل {seconds // 86400} ي"
+
+    def sources_label(self, now: Optional[int] = None) -> str:
+        names = []
+        for source in self.sources:
+            if source.name not in names:
+                names.append(source.name)
+        if not names:
+            return "بلا مصدر"
+        return " · ".join(names) + f" ({self._age(now)})"
+
+    def format_line(self, now: Optional[int] = None) -> str:
+        """سطر عربي واحد جاهز للتنبيه. لا يقول "آمنة" أبداً لغير المُتحقَّق."""
+        if self.verdict == "clean":
+            head = "🛡️ فحص المحفظة: لا ملاحظات"
+        elif self.verdict == "caution":
+            head = "⚠️ فحص المحفظة: ملاحظات"
+        elif self.verdict == "high_risk":
+            head = "🚨 فحص المحفظة: مخاطر"
         else:
-            params = {"wallet": wallet}
+            head = "❔ فحص المحفظة: غير مُتحقَّق"
 
-        headers = {"Accept": "application/json", "User-Agent": "tonzero-verify/1.0"}
-        if cfg["secret"]:
-            # Secret travels ONLY here — never in URLs, logs or messages.
-            headers["Authorization"] = "Bearer " + cfg["secret"]
+        parts = [head]
 
-        resp = requests.get(req_url, params=params, headers=headers, timeout=TIMEOUT)
-        out["http_status"] = resp.status_code
-        if resp.status_code != 200:
-            excerpt = (resp.text or "").replace("\n", " ").replace("\r", " ")[:160]
-            out["error"] = f"HTTP {resp.status_code} من الخدمة" + (f" — {excerpt}" if excerpt else "")
-            logger.warning("tonzero_verify HTTP %s (no body echoed)", resp.status_code)
-            return out
+        flags = self.flags()
+        if self.verdict in {"caution", "high_risk"} and flags:
+            parts.append("(" + ", ".join(flags[:4]) + ")")
+
+        if self.verdict == "unknown":
+            reason = self.error or (self.missing[0] if self.missing else "سبب غير معروف")
+            parts.append(f"— السبب: {REASON_LABELS.get(reason, reason)}")
+            parts.append("— لا تُعتبر آمنة")
+            if self.sources:
+                parts.append(f"— {self.sources_label(now)}")
+            return " ".join(parts)
+
+        parts.append(f"— {self.sources_label(now)}")
+        if self.stale:
+            parts.append("· بيانات قديمة، أعد المحاولة لاحقاً")
+        if "aml" not in self.coverage:
+            parts.append("· بلا فحص AML (تغطية جزئية)")
+        return " ".join(parts)
+
+    def format_block(self, now: Optional[int] = None) -> str:
+        """نص متعدد الأسطر للتفاصيل عند الطلب. كل سطر فحص + مصدره."""
+        lines = [f"<b>فحص المحفظة:</b> {VERDICT_LABELS.get(self.verdict, self.verdict)}"]
+        for check in self.checks:
+            source = check.source.name if check.source else "بلا مصدر"
+            flags = ", ".join(check.flags) if check.flags else check.status
+            lines.append(f"• {check.id}: {flags} — {source}")
+        missing = ", ".join(self.missing) if self.missing else "لا شيء"
+        lines.append(f"<b>نواقص:</b> {missing}")
+        if self.error:
+            lines.append(f"<b>خطأ:</b> {REASON_LABELS.get(self.error, self.error)}")
+        if self.as_of:
+            lines.append(f"<b>وقت الفحص:</b> {self._age(now)}")
+        return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# النقل الافتراضي (stdlib)
+# --------------------------------------------------------------------------- #
+
+def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float):
+    request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(getattr(response, "status", 200)), response.read(300_000), None
+    except urllib.error.HTTPError as error:
+        try:
+            body = error.read(20_000)
+        except Exception:
+            body = b""
+        return int(error.code), body, None
+    except Exception as error:  # مهلة/شبكة/DNS — لا نرفع، نعيد السبب
+        return None, None, type(error).__name__
+
+
+# --------------------------------------------------------------------------- #
+# العميل
+# --------------------------------------------------------------------------- #
+
+class WalletVerifyClient:
+    """عميل معزول: كاش + قاطع دائرة + رفض الردود غير المُصدرة."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        url: str = "",
+        secret: str = "",
+        timeout: float = 4.0,
+        cache_ttl: float = 300.0,
+        stale_ttl: float = 3600.0,
+        max_failures: int = 3,
+        cooldown: float = 600.0,
+        allow_http: bool = False,
+        wallets: Optional[Sequence[str]] = None,
+        transport: Optional[Transport] = None,
+        clock: Callable[[], float] = time.time,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.url = str(url or "").strip()
+        self._secret = str(secret or "").strip()
+        self.timeout = max(0.5, float(timeout))
+        self.cache_ttl = max(0.0, float(cache_ttl))
+        self.stale_ttl = max(self.cache_ttl, float(stale_ttl))
+        self.max_failures = max(1, int(max_failures))
+        self.cooldown = max(1.0, float(cooldown))
+        self.allow_http = bool(allow_http)
+        self.wallets: tuple[str, ...] = parse_wallet_list(",".join(str(w) for w in (wallets or ())))
+        self._transport: Transport = transport or _urllib_transport
+        self._clock = clock
+        self._log = logger or _LOG
+
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, WalletVerdict]] = {}
+        self._failures = 0
+        self._open_until = 0.0
+        self._inflight: dict[str, threading.Event] = {}
+
+    # ------------------------------------------------------------ الإعداد
+    @classmethod
+    def from_env(
+        cls,
+        env: Optional[Mapping[str, str]] = None,
+        **overrides,
+    ) -> "WalletVerifyClient":
+        source = dict(os.environ) if env is None else dict(env)
+
+        def flag(name: str, default: bool = False) -> bool:
+            raw = str(source.get(name, "")).strip().lower()
+            if not raw:
+                return default
+            return raw in {"1", "true", "yes", "on"}
+
+        def number(name: str, default: float) -> float:
+            try:
+                return float(str(source.get(name, "")).strip() or default)
+            except ValueError:
+                return default
+
+        kwargs = dict(
+            enabled=flag("TON_VERIFY_ENABLED", False),
+            url=str(source.get("TON_VERIFY_URL", "")).strip(),
+            secret=str(source.get("TON_VERIFY_SECRET", "")).strip(),
+            timeout=number("TON_VERIFY_TIMEOUT", 4.0),
+            cache_ttl=number("TON_VERIFY_CACHE_TTL", 300.0),
+            stale_ttl=number("TON_VERIFY_STALE_TTL", 3600.0),
+            max_failures=int(number("TON_VERIFY_MAX_FAILURES", 3)),
+            cooldown=number("TON_VERIFY_COOLDOWN", 600.0),
+            allow_http=flag("TON_VERIFY_ALLOW_HTTP", False),
+            wallets=parse_wallet_list(
+                source.get("TON_VERIFY_WALLETS") or source.get("TON_VERIFY_WALLET") or ""
+            ),
+        )
+        kwargs.update(overrides)
+        return cls(**kwargs)
+
+    def _configuration_error(self) -> Optional[str]:
+        if not self.enabled:
+            return "disabled"
+        if not self.url or not self._secret:
+            return "not_configured"
+        parsed = urllib.parse.urlsplit(self.url)
+        if parsed.scheme not in {"https"} and not (self.allow_http and parsed.scheme == "http"):
+            return "not_configured"
+        if not parsed.netloc or "@" in parsed.netloc:
+            return "not_configured"
+        return None
+
+    # ------------------------------------------------------------ أدوات
+    @staticmethod
+    def _ref(address: str) -> str:
+        return hashlib.sha256(address.encode("utf-8")).hexdigest()[:12]
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _request_url(self, raw: str) -> str:
+        separator = "&" if "?" in self.url else "?"
+        query = urllib.parse.urlencode({"address": raw, "scope": "wallet"})
+        return f"{self.url}{separator}{query}"
+
+    def _fresh(self, address: str) -> Optional[WalletVerdict]:
+        with self._lock:
+            entry = self._cache.get(address)
+            if not entry:
+                return None
+            stored_at, verdict = entry
+            if self._now() - stored_at < self.cache_ttl:
+                return verdict
+            return None
+
+    def _stale(self, address: str) -> Optional[WalletVerdict]:
+        with self._lock:
+            entry = self._cache.get(address)
+            if not entry:
+                return None
+            stored_at, verdict = entry
+            if self._now() - stored_at < self.stale_ttl:
+                return WalletVerdict(
+                    address=verdict.address,
+                    verdict=verdict.verdict,
+                    confidence=verdict.confidence,
+                    checks=verdict.checks,
+                    missing=verdict.missing,
+                    coverage=verdict.coverage,
+                    as_of=verdict.as_of,
+                    stale=True,
+                    error=None,
+                )
+            return None
+
+    def _remember(self, address: str, verdict: WalletVerdict) -> None:
+        with self._lock:
+            if len(self._cache) > 500:
+                self._cache.clear()
+            self._cache[address] = (self._now(), verdict)
+
+    def _unknown(self, address: str, reason: str, *, checks: Sequence[Check] = (), missing=()) -> WalletVerdict:
+        return WalletVerdict(
+            address=address,
+            verdict="unknown",
+            confidence="none",
+            checks=tuple(checks),
+            missing=tuple(missing) or (reason,),
+            as_of=int(self._now()),
+            stale=False,
+            error=reason,
+        )
+
+    def _record_failure(self, reason: str, ref: str) -> None:
+        with self._lock:
+            self._failures += 1
+            if self._failures >= self.max_failures:
+                self._open_until = self._now() + self.cooldown
+        self._log.warning(
+            "wallet-verify failure ref=%s reason=%s failures=%s",
+            ref, reason, self._failures,
+        )
+
+    def _record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._open_until = 0.0
+
+    # ------------------------------------------------------------ التحليل
+    def _parse(self, body: bytes, expected_raw: str) -> "tuple[Optional[WalletVerdict], Optional[str]]":
+        try:
+            payload = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            return None, "malformed_response"
+        if not isinstance(payload, dict):
+            return None, "malformed_response"
+        if payload.get("schema") != SCHEMA:
+            return None, "schema_mismatch"
+        if normalize_ton_address(payload.get("address")) != expected_raw:
+            return None, "address_mismatch"
+
+        verdict = payload.get("verdict")
+        if verdict not in VERDICTS:
+            return None, "unverified_response"
+
+        raw_checks = payload.get("checks")
+        if not isinstance(raw_checks, list) or not raw_checks:
+            return None, "missing_source"
+
+        checks: list[Check] = []
+        for item in raw_checks:
+            if not isinstance(item, dict):
+                return None, "malformed_response"
+            check_id = item.get("id")
+            status = item.get("status")
+            if not isinstance(check_id, str) or not check_id or status not in STATUSES:
+                return None, "malformed_response"
+
+            source = None
+            raw_source = item.get("source")
+            if isinstance(raw_source, dict) and str(raw_source.get("name") or "").strip():
+                fetched_at = raw_source.get("fetched_at")
+                source = Source(
+                    name=str(raw_source["name"]).strip(),
+                    url=raw_source.get("url") if isinstance(raw_source.get("url"), str) else None,
+                    fetched_at=int(fetched_at) if isinstance(fetched_at, (int, float)) else None,
+                    kind=str(raw_source.get("kind") or "provider"),
+                )
+            elif status != "unavailable":
+                # فحص ناجح/محمّل بلا مصدر = لا قيمة له.
+                return None, "missing_source"
+
+            detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+            checks.append(Check(id=check_id, status=status, source=source, detail=detail))
+
+        if not any(check.source for check in checks):
+            return None, "missing_source"
+
+        missing = payload.get("missing")
+        missing_tuple = tuple(str(item) for item in missing) if isinstance(missing, list) else ()
+        if verdict == "clean" and missing_tuple:
+            return None, "inconsistent_clean"
+        if verdict in {"clean", "caution"}:
+            # فحص إلزامي غير متاح لا يجوز أن يُترجم إلى "نظيف".
+            unavailable = [
+                check.id for check in checks
+                if check.id in MANDATORY_CHECKS and check.status == "unavailable"
+            ]
+            if unavailable and verdict == "clean":
+                return None, "inconsistent_clean"
+
+        coverage = payload.get("coverage")
+        coverage_tuple = (
+            tuple(str(item) for item in coverage)
+            if isinstance(coverage, list)
+            else tuple(check.id for check in checks if check.status != "unavailable")
+        )
+        as_of = payload.get("as_of")
+        # الخدمة ترسل ميلي ثانية؛ الحكم والعرض يعملان بالثواني.
+        as_of_seconds = 0
+        if isinstance(as_of, (int, float)):
+            # إذا كان الرقم أكبر بمئة مرة من ساعة العملية فهو ميلي ثانية.
+            as_of_seconds = int(as_of / 1000) if as_of > self._now() * 100 else int(as_of)
+        return (
+            WalletVerdict(
+                address=expected_raw,
+                verdict=str(verdict),
+                confidence=str(payload.get("confidence") or "none"),
+                checks=tuple(checks),
+                missing=missing_tuple,
+                coverage=coverage_tuple,
+                as_of=as_of_seconds or int(self._now()),
+                stale=False,
+                error=None,
+            ),
+            None,
+        )
+
+    # ------------------------------------------------------------ الواجهة
+    def check(self, address: object, *, refresh: bool = False) -> WalletVerdict:
+        """يعيد شهادة المحفظة. لا يرفع استثناءً ولا ينتظر أكثر من المهلة."""
+        raw = normalize_ton_address(address)
+        if raw is None:
+            return self._unknown("", "invalid_address")
+
+        config_error = self._configuration_error()
+        if config_error:
+            return self._unknown(raw, config_error)
+
+        if not refresh:
+            fresh = self._fresh(raw)
+            if fresh is not None:
+                return fresh
+
+        now = self._now()
+        with self._lock:
+            open_until = self._open_until
+        if now < open_until:
+            stale = self._stale(raw)
+            return stale if stale is not None else self._unknown(raw, "circuit_open")
+
+        ref = self._ref(raw)
+        owner = False
+        with self._lock:
+            event = self._inflight.get(raw)
+            if event is None:
+                event = threading.Event()
+                self._inflight[raw] = event
+                owner = True
+
+        if not owner:
+            event.wait(min(self.timeout, 1.0))
+            fresh = self._fresh(raw)
+            if fresh is not None:
+                return fresh
 
         try:
-            data = resp.json()
-        except Exception:
-            out["error"] = "استجابة غير JSON من الخدمة"
-            return out
-        if isinstance(data, list):
-            data = data[0] if data else None
-        if not isinstance(data, dict):
-            out["error"] = "شكل استجابة غير متوقع من الخدمة"
-            return out
-
-        source = str(_pick(data, "source", "provider", "aml_source", default="") or "")
-        trusted_flag = _pick(data, "trusted", "trusted_aml")
-        out["verdict"] = _normalize_verdict(
-            _pick(data, "verdict", "status", "result", "risk_level", "risk")
-        )
-        out["source"] = source
-        out["risk_score"] = _num(_pick(data, "risk_score", "score"))
-        out["details"] = str(_pick(data, "details", "message", "reason", default="") or "")
-        out["trusted"] = bool(trusted_flag) or source.strip().lower() in TRUSTED_AML_SOURCES
-        out["ok"] = True
-        return out
-
-    except requests.Timeout:
-        out["error"] = f"انتهت مهلة الاتصال بالخدمة ({TIMEOUT:g} ث)"
-        logger.warning("tonzero_verify timeout after %ss", TIMEOUT)
-        return out
-    except Exception as e:  # noqa: BLE001 — isolation is the whole point
-        out["error"] = f"فشل الاتصال بالخدمة ({type(e).__name__})"
-        logger.warning("tonzero_verify request failed: %s", type(e).__name__)
-        return out
-
-
-def check() -> dict:
-    """Check every configured wallet. Never raises.
-
-    Returns {"enabled": bool, "wallets": [...], "results": [...], "error": str|None}
-    """
-    res = {"enabled": False, "wallets": [], "results": [], "error": None}
-    try:
-        cfg = _cfg()
-        res["enabled"] = cfg["enabled"]
-        if not cfg["enabled"]:
-            return res
-        if not cfg["url"]:
-            res["error"] = "TON_VERIFY_ENABLED مضبوط لكن TON_VERIFY_URL غير مضبوط"
-            return res
-        if not cfg["wallets"]:
-            res["error"] = (
-                "TON_VERIFY_ENABLED مضبوط لكن لا توجد محفظة "
-                "(TON_VERIFY_WALLET / TON_VERIFY_WALLETS)"
+            status, body, transport_error = self._transport(
+                self._request_url(raw),
+                {
+                    "accept": "application/json",
+                    "authorization": f"Bearer {self._secret}",
+                    "user-agent": "ton-bot-verify/1.0",
+                },
+                self.timeout,
             )
-            return res
-        res["wallets"] = list(cfg["wallets"])
-        for w in cfg["wallets"]:
-            res["results"].append(verify_wallet(w, cfg))
-        return res
-    except Exception as e:  # noqa: BLE001
-        res["error"] = f"خطأ داخلي في فحص المحفظة ({type(e).__name__})"
-        logger.warning("tonzero_verify check failed: %s", type(e).__name__)
-        return res
+        except Exception as error:  # نقل معطوب لا يكسر البوت
+            status, body, transport_error = None, None, type(error).__name__
+        finally:
+            if owner:
+                with self._lock:
+                    self._inflight.pop(raw, None)
+                event.set()
+
+        if status is None:
+            reason = "timeout" if (transport_error or "").lower() in {"timeout", "timedout", "timeouterror"} else "network_error"
+            self._record_failure(reason, ref)
+            stale = self._stale(raw)
+            return stale if stale is not None else self._unknown(raw, reason)
+
+        if status == 401 or status == 403:
+            self._record_failure("unauthorized", ref)
+            return self._unknown(raw, "unauthorized")
+        if status == 429:
+            self._record_failure("rate_limited", ref)
+            stale = self._stale(raw)
+            return stale if stale is not None else self._unknown(raw, "rate_limited")
+        if status != 200:
+            self._record_failure("provider_error", ref)
+            stale = self._stale(raw)
+            return stale if stale is not None else self._unknown(raw, "provider_error")
+
+        verdict, reason = self._parse(body or b"", raw)
+        if verdict is None:
+            # رد غير موثوق: لا يُخزَّن ولا يُعتمد، ولا يُعطّل الدائرة بحدة.
+            self._log.warning("wallet-verify rejected ref=%s reason=%s", ref, reason)
+            stale = self._stale(raw)
+            return stale if stale is not None else self._unknown(raw, reason or "unverified_response")
+
+        self._record_success()
+        self._remember(raw, verdict)
+        return verdict
+
+    def check_wallets(self, addresses: Optional[Sequence[str]] = None) -> "tuple[WalletVerdict, ...]":
+        """يفحص المحافظ المُهيَّأة (أو الممرَّرة) ويعيد شهادة لكل واحدة.
+
+        لا يرفع استثناءً، ولا يتصل بالشبكة إن كانت القائمة فارغة أو الميزة متوقفة.
+        """
+        targets = tuple(addresses) if addresses is not None else self.wallets
+        seen: list[str] = []
+        verdicts: list[WalletVerdict] = []
+        for address in targets:
+            key = normalize_ton_address(address) or str(address)
+            if key in seen:
+                continue
+            seen.append(key)
+            verdicts.append(self.check(address))
+        return tuple(verdicts)
+
+    def summary_lines(self, now: Optional[int] = None) -> "tuple[str, ...]":
+        """أسطر جاهزة تُلحق برسالة التنبيه (فارغة إن لم تُهيَّأ محافظ)."""
+        return tuple(verdict.format_line(now) for verdict in self.check_wallets())
 
 
-def format_report(res: dict) -> str:
-    """Concise Arabic HTML report: verdict + source, never an acquittal
-    without a trusted AML source. Never raises."""
-    try:
-        res = res or {}
-        if not res.get("enabled"):
-            return (
-                "ℹ️ <b>فحص المحفظة المرتبطة غير مفعّل</b>\n"
-                "اضبط <code>TON_VERIFY_ENABLED=1</code> و"
-                "<code>TON_VERIFY_URL</code> و<code>TON_VERIFY_WALLET</code> "
-                "لتفعيل الفحص."
-            )
-        if res.get("error"):
-            return (
-                "❌ <b>تعذر فحص المحفظة</b>\n"
-                f"<code>{html.escape(str(res['error'])[:300])}</code>"
-            )
+def format_verdict_line(verdict: WalletVerdict, now: Optional[int] = None) -> str:
+    """اختصار للاستخدام في bot.py."""
+    return verdict.format_line(now)
 
-        results = res.get("results") or []
-        lines = ["🛡 <b>فحص المحفظة المرتبطة</b>"]
-        if not results:
-            lines.append("❓ لا توجد نتائج لعرضها.")
-            return "\n".join(lines)
 
-        for r in results:
-            r = r or {}
-            wallet = str(r.get("wallet") or "?")
-            verdict = r.get("verdict")
-            source = str(r.get("source") or "").strip()
-            trusted = bool(r.get("trusted"))
-            esc_src = html.escape(source)
-            lines.append("")
-            lines.append(f"👛 المحفظة: <code>{html.escape(wallet)}</code>")
+# --------------------------------------------------------------------------- #
+# أداة سطر أوامر للتحقق التشغيلي (بلا بوت)
+# --------------------------------------------------------------------------- #
 
-            if verdict == "risk":
-                head = "⚠️ الحكم: إشارات مخاطر"
-                if trusted and source:
-                    head += f" — حسب <b>{esc_src}</b> (مصدر موثوق)"
-                lines.append(head)
-            elif verdict == "clean":
-                if trusted and source:
-                    lines.append(
-                        f"✅ الحكم: سليم — حسب مصدر AML موثوق: <b>{esc_src}</b>"
-                    )
-                elif source:
-                    lines.append(
-                        f"✅ لا توجد إشارات مخاطر ظاهرة من <b>{esc_src}</b> — "
-                        "<i>هذا ليس حكم براءة</i> "
-                        "(المصدر ليس AML موثوقًا)"
-                    )
-                else:
-                    lines.append(
-                        "✅ لا توجد إشارات مخاطر ظاهرة — "
-                        "<i>هذا ليس حكم براءة</i> "
-                        "(لا يوجد مصدر AML موثوق)"
-                    )
-            else:  # unknown / error
-                err = str(r.get("error") or r.get("details") or "").strip()
-                head = "❓ الحكم: غير معروف"
-                if err:
-                    head += f" — {html.escape(err[:160])}"
-                lines.append(head)
+def _main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
 
-            if source and verdict in ("clean", "risk"):
-                lines.append(f"📡 المصدر: <code>{esc_src}</code>")
-            score = r.get("risk_score")
-            if score is not None:
-                try:
-                    lines.append(f"📊 درجة المخاطر: {float(score):g}")
-                except (TypeError, ValueError):
-                    pass
-            if verdict in ("clean", "risk") and r.get("details"):
-                lines.append(f"📝 {html.escape(str(r['details'])[:200])}")
+    parser = argparse.ArgumentParser(
+        description="يطلب شهادة تحقق محفظة من خدمة /api/verify ويطبعها مع مصادرها."
+    )
+    parser.add_argument("--address", action="append", default=[], help="عنوان TON (يمكن تكراره)")
+    parser.add_argument("--json", action="store_true", help="اطبع الشهادة كاملة JSON")
+    parser.add_argument("--block", action="store_true", help="اطبع تفصيل كل فحص")
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
-        return "\n".join(lines)
-    except Exception:  # noqa: BLE001 — report rendering must never crash
-        logger.warning("tonzero_verify format_report failed", exc_info=True)
-        return "❌ تعذر عرض نتيجة فحص المحفظة."
+    client = WalletVerifyClient.from_env()
+    targets = list(args.address) or list(client.wallets)
+    if not targets:
+        print("لا يوجد عنوان: مرّر --address أو اضبط TON_VERIFY_WALLET(S).")
+        return 2
+
+    exit_code = 0
+    for address in targets:
+        verdict = client.check(address)
+        if args.json:
+            print(json.dumps(verdict.as_dict(), ensure_ascii=False, indent=2))
+        elif args.block:
+            print(verdict.format_block())
+        else:
+            print(verdict.format_line())
+        if verdict.verdict == "high_risk":
+            exit_code = max(exit_code, 3)
+        elif not verdict.is_verified:
+            exit_code = max(exit_code, 1)
+    return exit_code
+
+
+if __name__ == "__main__":  # pragma: no cover - أداة تشغيل
+    raise SystemExit(_main())

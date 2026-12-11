@@ -1,0 +1,14 @@
+# Keep the build context identical to the archive contents.
+.git
+.gitignore
+**/__pycache__
+**/*.py[cod]
+**/*.sqlite3
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+.pytest_cache
+.env
+.env.*
+*.env
+deployment
+*.zip

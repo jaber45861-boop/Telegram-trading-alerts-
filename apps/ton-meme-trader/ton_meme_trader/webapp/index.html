@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#070a11" />
+  <meta name="description" content="TON Meme Trader — منصة عربية لاستكشاف عملات GRAM وتحليلها فنيًا ومتابعتها، مع اتصال محفظة TON Connect." />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <title>TON Meme Trader — منصة تحليل وتداول عملات GRAM</title>
+  <link rel="icon" type="image/png" href="/icon-180.png" />
+</head>
+<body>
+  <a class="skip-link" href="#view">تجاوز إلى المحتوى</a>
+
+  <header class="app-header">
+    <div class="container header-inner">
+      <a class="brand" href="#/" aria-label="TON Meme Trader — الصفحة الرئيسية">
+        <span class="brand-mark" aria-hidden="true">T</span>
+        <span class="brand-text">
+          <strong>TON Meme Trader</strong>
+          <small>منصة تحليل وتداول</small>
+        </span>
+      </a>
+
+      <nav class="nav" id="main-nav" aria-label="التنقل الرئيسي">
+        <a href="#/" data-nav="market">السوق</a>
+        <a href="#/explore" data-nav="explore">استكشاف</a>
+        <a href="#/presales" data-nav="presales">إدراجات وبيع مسبق</a>
+        <a href="#/token" data-nav="token">التحليل الفني</a>
+        <a href="#/trade" data-nav="trade">التداول</a>
+        <a href="#/bot" data-nav="bot">التداول الآلي</a>
+        <a href="#/watchlist" data-nav="watchlist">المتابعة</a>
+        <a href="#/zero" data-nav="zero">الوكيل</a>
+        <a href="#/account" data-nav="account">الحساب</a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="alert-center" id="alert-center">
+          <button type="button" class="btn-icon alert-bell" id="alert-bell" aria-haspopup="true"
+            aria-expanded="false" aria-controls="alert-panel" aria-label="سجل الإشعارات" title="سجل إشعارات المتابعة">
+            <span aria-hidden="true">🔔</span>
+            <span class="alert-badge" id="alert-badge" hidden>0</span>
+          </button>
+          <div class="alert-panel" id="alert-panel" role="dialog" aria-label="سجل الإشعارات" hidden></div>
+        </div>
+        <div id="wallet-chip" class="wallet-chip" hidden>
+          <button type="button" class="wallet-address mono" id="wallet-copy" title="نسخ عنوان المحفظة" dir="ltr"></button>
+          <span class="wallet-network" id="wallet-network"></span>
+          <button type="button" class="btn-icon" id="wallet-disconnect" title="فصل المحفظة" aria-label="فصل المحفظة">⏻</button>
+        </div>
+        <button type="button" class="btn btn-primary" id="wallet-connect">اتصال المحفظة</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="view" class="container view" tabindex="-1"></main>
+
+  <footer class="app-footer">
+    <div class="container footer-inner">
+      <p><strong>TON Meme Trader</strong> — واجهة مستقلة تعمل في المتصفح بدون بوت Telegram.</p>
+      <p class="muted">بيانات السوق: DexScreener · الشموع: GeckoTerminal · التسعير والتداول: STON.fi · الرسوم: TradingView Lightweight Charts.</p>
+      <p class="muted">لا نطلب العبارة السرية أو المفتاح الخاص، ولا نرسل أي معاملة دون موافقتك داخل محفظتك. التداول عالي المخاطر.</p>
+    </div>
+  </footer>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

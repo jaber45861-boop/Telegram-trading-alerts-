@@ -29,19 +29,46 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# --- tonzero_verify: linked-wallet safety check (isolated, optional) --------
+# --- tonzero_verify: official wallet attestation client (isolated) ----------
+# Contract: tonverify/v1 — service api/verify.js + WalletVerifyClient, both
+# adopted from TON-Meme-Trader integrations/ton_bot (see WALLET_VERIFY.md).
 # The module is OPTIONAL at runtime: if tonzero_verify.py was not uploaded
-# next to bot.py we simply disable the feature and keep running — an import
-# failure must never take the bot down. The module itself never raises and
-# reads TON_VERIFY_* env vars at call time.
+# next to bot.py we disable the feature and keep running — an import failure
+# must never take the bot down. The client never raises, caches verdicts and
+# carries its own circuit breaker.
 try:
-    import tonzero_verify as _tonverify
+    from tonzero_verify import WalletVerifyClient
 except Exception as _tv_exc:  # pragma: no cover — defensive by design
-    _tonverify = None
+    WalletVerifyClient = None
     logger.warning(
         "tonzero_verify unavailable (%s) — linked-wallet checks disabled",
         type(_tv_exc).__name__,
     )
+
+_tv_client = None
+
+
+def _get_tv_client():
+    """Lazily build (once) the WalletVerifyClient from TON_VERIFY_* env."""
+    global _tv_client
+    if _tv_client is None and WalletVerifyClient is not None:
+        _tv_client = WalletVerifyClient.from_env()
+    return _tv_client
+
+
+def _wallet_summary_lines() -> str:
+    """Arabic summary lines appended to alert messages ('' when off/unset).
+
+    Fully isolated: any failure → empty string, alerts never affected.
+    """
+    try:
+        client = _get_tv_client()
+        if client is None or not client.enabled or not client.wallets:
+            return ""
+        return "\n".join(client.summary_lines())
+    except Exception:  # noqa: BLE001 — isolation is the whole point
+        logger.warning("tonzero_verify summary skipped", exc_info=True)
+        return ""
 
 # Initialize bot and per-user state
 bot = TeleBot(BOT_TOKEN, parse_mode='HTML')
@@ -308,12 +335,14 @@ def check_token(token: dict):
                 last_liq_alert = _safe_float(state.get("last_liquidity_alert_ts"), 0.0) or 0.0
                 if (now - last_liq_alert) > int(COOLDOWN_PERIOD or 600):
                     safe_name = html.escape(name)
+                    _wl = _wallet_summary_lines()
                     rug_msg = (
                         f"🚨 <b>تحذير سحب سيولة (Liquidity Pull)</b> - {safe_name}\n"
                         f"📉 السيولة: <code>{_fmt_usd(prev_liq)}</code> ← <code>{_fmt_usd(new_liq)}</code> "
                         f"(−{liq_drop:.1f}%)\n"
                         f"⚖️ الحد الإعدادي: {threshold:g}%\n\n"
                         f"{_market_footer(market)}"
+                        + (f"\n\n{_wl}" if _wl else "")
                     )
                     if send_telegram(rug_msg):
                         state["last_liquidity_alert_ts"] = now
@@ -358,6 +387,7 @@ def check_token(token: dict):
             # ✅ Escape dynamic token name for Telegram HTML safety
             safe_name = html.escape(name)
             footer = _market_footer(market)
+            _wl = _wallet_summary_lines()
             risk_msg = (
                 f"⚡ <b>هبوط حاد - {safe_name}</b>\n"
                 f"سعر: <code>{price}</code> | قمة: <code>{_safe_float(state.get('peak_price'))}</code> (-{drop_from_peak:.2f}%)\n\n"
@@ -365,6 +395,7 @@ def check_token(token: dict):
                 f"<b>تحليل الهبوط/السيولة:</b>\n{format_sharp_drop_analysis({'drop_from_peak': drop_from_peak, 'price': price, 'peak': _safe_float(state.get('peak_price')), 'liquidity_usd': current_liquidity_usd})}\n\n"
                 f"<b>تركيز الحاملين/حركة المحافظ (تقديري):</b>\n{format_holder_risk_summary(holder_summary)}\n\n"
                 f"📐 المستويات: {build_levels_compact(token, state, price)}"
+                + (f"\n\n{_wl}" if _wl else "")
                 + (f"\n{footer}" if footer else "")
             )
             if send_telegram(risk_msg):
@@ -408,8 +439,8 @@ def check_token(token: dict):
 
 # --- tonzero_verify: periodic background check (fully isolated) -------------
 # Runs at most once every TONVERIFY_INTERVAL_SEC seconds, swallows EVERY
-# exception, and only ever emits ONE alert when a wallet transitions INTO
-# the risk verdict (re-armed after it leaves that state). Disabled module /
+# exception, and only ever emits ONE alert when a wallet moves INTO the
+# `high_risk` verdict (re-armed after it leaves that state). Disabled module /
 # disabled env / misconfig → instant no-op, loop unaffected.
 TONVERIFY_INTERVAL_SEC = 900  # background re-check every 15 minutes
 _tv_state = {"last_ts": 0.0, "risk_wallets": set()}
@@ -418,39 +449,37 @@ _tv_state = {"last_ts": 0.0, "risk_wallets": set()}
 def _tonverify_tick():
     """Background linked-wallet check — isolated from token monitoring.
 
-    Hard guarantees: never raises, never blocks longer than the short
-    tonzero_verify timeout, never sends anything unless a wallet moves
-    into the `risk` verdict.
+    Hard guarantees: never raises, never blocks longer than the client
+    timeout (TON_VERIFY_TIMEOUT, default 4s; verdicts cached 5 min), never
+    sends anything unless a wallet enters the `high_risk` verdict.
     """
-    if _tonverify is None:
+    if WalletVerifyClient is None:
         return
     try:
-        if not _tonverify.is_enabled():
+        client = _get_tv_client()
+        if client is None or not client.enabled:
             return
         now = time.time()
         if now - _tv_state["last_ts"] < TONVERIFY_INTERVAL_SEC:
             return
         _tv_state["last_ts"] = now  # set BEFORE the call: a down service is retried in 15 min, not every loop
-        res = _tonverify.check()
-        results = (res or {}).get("results") or []
-        risk_now = {r.get("wallet") for r in results if r.get("verdict") == "risk"}
+        verdicts = client.check_wallets()  # never raises (client guarantee)
+        risk_now = {v.address for v in verdicts if v.verdict == "high_risk"}
         prev = _tv_state["risk_wallets"]
         new_risk = risk_now - prev
         _tv_state["risk_wallets"] = risk_now
         if new_risk:
-            fresh = [r for r in results if r.get("wallet") in new_risk]
+            fresh = [v for v in verdicts if v.address in new_risk]
             logger.warning(
-                "tonzero_verify: risk verdict for %s",
+                "tonzero_verify: high_risk verdict for %s",
                 ", ".join(sorted(str(w) for w in new_risk)),
             )
             send_telegram(
                 "🛡 <b>تنبيه فحص المحفظة المرتبطة</b>\n"
-                + _tonverify.format_report(
-                    {"enabled": True, "results": fresh, "error": None}
-                )
+                + "\n\n".join(v.format_line() for v in fresh)
             )
         else:
-            logger.info("tonzero_verify: background check ok (%d wallet(s))", len(results))
+            logger.info("tonzero_verify: background check ok (%d wallet(s))", len(verdicts))
     except Exception as e:  # noqa: BLE001 — monitoring must survive anything
         logger.warning("tonzero_verify background check skipped: %s", type(e).__name__)
 
@@ -1047,7 +1076,7 @@ def handle_verify(message: types.Message):
     """
     if not is_authorized(message):
         return
-    if _tonverify is None:
+    if WalletVerifyClient is None:
         _reply(
             message,
             "⚠️ وحدة فحص المحفظة (tonzero_verify) غير مثبتة مع هذا النشر — "
@@ -1056,8 +1085,30 @@ def handle_verify(message: types.Message):
         )
         return
     try:
-        res = _tonverify.check()
-        _reply(message, _tonverify.format_report(res), MAIN_KEYBOARD)
+        client = _get_tv_client()
+        if client is None or not client.enabled:
+            _reply(
+                message,
+                "ℹ️ <b>فحص المحفظة المرتبطة غير مفعّل</b>\n"
+                "اضبط <code>TON_VERIFY_ENABLED=1</code> و<code>TON_VERIFY_URL</code> "
+                "و<code>TON_VERIFY_SECRET</code> و<code>TON_VERIFY_WALLET</code> "
+                "(العقد الكامل: <code>WALLET_VERIFY.md</code>).",
+                MAIN_KEYBOARD,
+            )
+            return
+        verdicts = client.check_wallets()
+        if not verdicts:
+            _reply(
+                message,
+                "ℹ️ لا توجد محفظة مربوطة — اضبط <code>TON_VERIFY_WALLET</code> "
+                "أو <code>TON_VERIFY_WALLETS</code>.",
+                MAIN_KEYBOARD,
+            )
+            return
+        report = "🛡 <b>فحص المحفظة المرتبطة</b>\n\n" + "\n\n".join(
+            v.format_block() for v in verdicts
+        )
+        _reply(message, report, MAIN_KEYBOARD)
     except Exception:  # noqa: BLE001 — user always gets an answer
         logger.exception("/verify failed")
         _reply(

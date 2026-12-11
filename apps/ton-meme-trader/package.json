@@ -1,0 +1,11 @@
+{
+  "name": "ton-meme-trader",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node tests/verify.test.mjs"
+  }
+}

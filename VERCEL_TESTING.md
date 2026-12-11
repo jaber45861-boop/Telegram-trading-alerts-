@@ -135,25 +135,19 @@ curl "https://api.telegram.org/bot${TOKEN}/getWebhookInfo"
   قصيرة العمر) — اختبار وظائف المراقبة عبر الأوامر (`/levels`، التنبيهات تُحاكى عبر
   `check_token`) أو على HF مباشرة.
 
-## نقطة `/api/verify` (api/verify.js)
+## نقطة `/api/verify` (api/verify.js) — العقد الرسمي tonverify/v1
 
-endpoint serverless منفصل (Node.js) يعيد **دائمًا JSON** (`Content-Type:
-application/json`) ولا يعيد HTML أبدًا — مصمم للاستدعاء كخدمة فحص محفظة
-اختيارية من البوت أو من أي عميل خارجي.
+الخدمة **م adopts رسمياً** من TON-Meme-Trader (`integrations/ton_bot`) —
+ليست stub بعد. التفاصيل الكاملة في `WALLET_VERIFY.md`.
 
-| المتغير | الوصف |
-|---|---|
-| `TON_VERIFY_WALLET` / `TON_VERIFY_WALLETS` | مصدر المحفظة من البيئة (أو عبر `?wallet=` أو جسم POST) |
-| `VERIFY_SHARED_SECRET` | اختياري — إذا ضُبط واجب إرسال القيمة نفسها في `x-verify-secret` أو `Authorization: Bearer` أو `?secret=`/`?token=` أو جسم الطلب (مقارنة آمنة زمنيًا؛ الخطأ → **401** JSON) |
-
-- **الطرق:** `GET` و`POST` فقط (غيرها → `405` JSON).
-- **شكل الرد دائمًا:** `{ status, ok, wallet, verdict, message }` — نجاح
-  GET/POST عبر `res.status(200).json(...)`؛ مع المحفظة → `verdict: "verified"`،
-  بدونها → `verdict: "ok"` (صحة الخدمة).
-- **عزل `/api/*` عن أي SPA rewrite:** `vercel.json` **لا يحتوي أي**
-  `rewrites`/`routes` إطلاقًا (لا يوجد SPA في هذا المشروع)، وVercel يطابق
-  ملفات `/api/*` من الـ filesystem **قبل** مرحلة الـ rewrites — فلا يمكن
-  أي قاعدة fallback اعتراضها. إن أضفت rewrite مستقبلاً استبعد `/api/` صراحةً:
-  `{"source": "/((?!api/).*)", "destination": "/index.html"}`.
-- **الاختبار:** `node tests/test_verify_api.js` (Mock + جولة HTTP حقيقية
-  عبر Node http — بلا شبكة).
+- **الطرق:** GET/POST · `?address=<TON>&scope=wallet` (أو جسم JSON) ·
+  ترويسة `Authorization: Bearer <VERIFY_SHARED_SECRET>`.
+- **إلزامي:** بلا `VERIFY_SHARED_SECRET` تُعيد **503** (`verify_not_configured`).
+- **الرد:** `{ok, schema:"tonverify/v1", scope, address, verdict, confidence,
+  missing, coverage, checks[{id,status,source{name,url,fetched_at},detail}],
+  facts, as_of, cache}` — الأحكام: `clean|caution|high_risk|unknown`.
+- **المصادر:** TEP-64 محلي + `tonapi.io` (حساب/scam/jetton) + خانة AML
+  (غير مهيأة ⇒ `clean` مستحيل افتراضيًا `VERIFY_REQUIRE_AML=true`).
+- **عزل `/api/*`:** `vercel.json` الجذري بلا SPA rewrites؛ وأي rewrite مستقبلي
+  يجب أن يستثني `/api/` صراحةً: `{"source": "/((?!api/).*)", ...}`.
+- **الاختبارات:** `node tests/verify.test.mjs` (25، بلا شبكة).
