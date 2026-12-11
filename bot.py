@@ -249,23 +249,66 @@ def check_token(token: dict):
     })
 
     try:
-        # ✅ Fetch pool info safely - returns {} on 404, timeout, or missing data
-        pool_info = _safe_get_pool_info(contract)
+        # ✅ Market first: STON.fi vs DeDust (price + liquidity + holders + swap link)
+        market = fetch_dex_market(contract, str(token.get("side") or "SELL"))
+        best = market.get("best") or {}
+        price = _safe_float(best.get("price"), None)
 
-        # --- Price detection ---
-        price = None
-        if pool_info and pool_info.get("priceUsd") is not None:
-            price = float(pool_info["priceUsd"])
-        elif pool_info and pool_info.get("price") is not None:
-            price = _safe_float(pool_info["price"])
+        # ✅ GeckoTerminal/TonAPI context + price fallback (kept for continuity)
+        pool_info = {}
+        if price is None:
+            pool_info = _safe_get_pool_info(contract)
+            if pool_info and pool_info.get("priceUsd") is not None:
+                price = float(pool_info["priceUsd"])
+            elif pool_info and pool_info.get("price") is not None:
+                price = _safe_float(pool_info["price"])
 
         # If no price found, log and exit early (no alert possible)
         if price is None:
-            logger.debug(f"No price found for {name} (contract {contract}), skipping alert check")
+            logger.info(f"No price for {name} (contract {contract[:12]}) from STON.fi/DeDust or fallback — skipping alert check")
             return
 
-        # --- Liquidity ---
-        current_liquidity_usd = _safe_float(pool_info.get("liquidity_usd")) if pool_info else 0
+        # --- Liquidity: aggregated STON.fi + DeDust first, fallbacks after
+        current_liquidity_usd = _safe_float(market.get("liquidity_usd"), 0.0) or 0.0
+        if current_liquidity_usd <= 0 and pool_info:
+            current_liquidity_usd = _safe_float(pool_info.get("liquidity_usd"), 0.0)
+        if current_liquidity_usd <= 0:
+            current_liquidity_usd = _safe_float(token.get("total_reserve"), 0.0)
+        holders_count = market.get("holders_count")
+
+        # --- Liquidity pull / rug detection vs the last stored reading
+        prev_liq = _safe_float(state.get("last_liquidity_usd"), 0.0) or 0.0
+        new_liq = current_liquidity_usd
+        if prev_liq > 0 and 0 < new_liq < prev_liq:
+            liq_drop = (prev_liq - new_liq) / prev_liq * 100.0
+            threshold = float(LIQUIDITY_PULL_PCT or 45.0)
+            if liq_drop >= threshold:
+                last_liq_alert = _safe_float(state.get("last_liquidity_alert_ts"), 0.0) or 0.0
+                if (now - last_liq_alert) > int(COOLDOWN_PERIOD or 600):
+                    safe_name = html.escape(name)
+                    rug_msg = (
+                        f"🚨 <b>تحذير سحب سيولة (Liquidity Pull)</b> - {safe_name}\n"
+                        f"📉 السيولة: <code>{_fmt_usd(prev_liq)}</code> ← <code>{_fmt_usd(new_liq)}</code> "
+                        f"(−{liq_drop:.1f}%)\n"
+                        f"⚖️ الحد الإعدادي: {threshold:g}%\n\n"
+                        f"{_market_footer(market)}"
+                    )
+                    if send_telegram(rug_msg):
+                        state["last_liquidity_alert_ts"] = now
+                        logger.warning(
+                            "Liquidity pull for %s (contract=%s): $%.0f -> $%.0f (-%.1f%%, threshold %.1f%%)",
+                            name, contract[:12], prev_liq, new_liq, liq_drop, threshold,
+                        )
+                        notify_alert_site("liquidity_pull", {
+                            "name": name, "contract": contract,
+                            "previous_liquidity_usd": round(prev_liq, 2),
+                            "liquidity_usd": round(new_liq, 2),
+                            "drop_pct": round(liq_drop, 2),
+                            "threshold_pct": threshold,
+                            "holders_count": holders_count,
+                            "swap_url": best.get("swap_url"),
+                            "comparison": market.get("comparison"),
+                        })
 
         # --- Drop calculation ---
         drop_from_peak = 0.0
@@ -287,9 +330,12 @@ def check_token(token: dict):
             )
 
         if is_sharp_drop and sharp_cooldown_ok and liquidity_ok:
+            if not pool_info:
+                pool_info = _safe_get_pool_info(contract)  # context only on alert (keeps loop light)
             holder_summary = _safe_fetch_holder_summary(contract)
             # ✅ Escape dynamic token name for Telegram HTML safety
             safe_name = html.escape(name)
+            footer = _market_footer(market)
             risk_msg = (
                 f"⚡ <b>هبوط حاد - {safe_name}</b>\n"
                 f"سعر: <code>{price}</code> | قمة: <code>{_safe_float(state.get('peak_price'))}</code> (-{drop_from_peak:.2f}%)\n\n"
@@ -297,22 +343,37 @@ def check_token(token: dict):
                 f"<b>تحليل الهبوط/السيولة:</b>\n{format_sharp_drop_analysis({'drop_from_peak': drop_from_peak, 'price': price, 'peak': _safe_float(state.get('peak_price')), 'liquidity_usd': current_liquidity_usd})}\n\n"
                 f"<b>تركيز الحاملين/حركة المحافظ (تقديري):</b>\n{format_holder_risk_summary(holder_summary)}\n\n"
                 f"📐 المستويات: {build_levels_compact(token, state, price)}"
+                + (f"\n{footer}" if footer else "")
             )
-            send_telegram(risk_msg)
-            state["last_sharp_drop_alert_ts"] = now
+            if send_telegram(risk_msg):
+                state["last_sharp_drop_alert_ts"] = now
+                notify_alert_site("price_alert", {
+                    "type": "sharp_drop", "name": name, "contract": contract,
+                    "price": price, "peak_price": _safe_float(state.get("peak_price")),
+                    "change_pct": round(-drop_from_peak, 2),
+                    "liquidity_usd": current_liquidity_usd or None,
+                    "holders_count": holders_count,
+                    "swap_url": best.get("swap_url"),
+                    "platform": best.get("platform"),
+                    "comparison": market.get("comparison"),
+                })
 
-        # --- Tiered levels evaluation ---
+        # --- Tiered levels evaluation
         try:
-            tier_changed = evaluate_tiered_levels(token, state, price, now, pool_info=pool_info)
+            tier_changed = evaluate_tiered_levels(
+                token, state, price, now, pool_info=pool_info, market=market)
         except Exception as e:
             logger.error(f"Tiered-level evaluation error for {name}: {e}")
 
-        state["pool"] = pool_info.get("address") if pool_info else None
+        state["pool"] = pool_info.get("address") if pool_info else state.get("pool")
         state["last_pool_address"] = state.get("pool")
-        state["last_dex_name"] = pool_info.get("dex_name") if pool_info else None
+        state["last_dex_name"] = (pool_info.get("dex_name") if pool_info else None) or best.get("platform")
         if current_liquidity_usd > 0:
             state["last_liquidity_usd"] = current_liquidity_usd
             state["last_liquidity_ts"] = now
+        if holders_count is not None:
+            state["holders_count"] = holders_count
+        _update_token_market_fields(contract, current_liquidity_usd or None, holders_count)
 
         state_changed = True
         if state_changed:
@@ -370,26 +431,58 @@ def is_authorized(message: types.Message) -> bool:
     return False
 
 
-def _resolve_trade_price(token: dict, arg_price: str = None):
-    """Return (price, source_note) or (None, error_message)."""
+def _get_trade_context(token: dict, side: str = None, arg_price: str = None) -> dict:
+    """Resolve the trade price from the STON.fi vs DeDust comparison.
+
+    BUY adopts the LOWEST valid trusted price, SELL the HIGHEST (price 0,
+    untrusted/dead platforms and absurd outliers are excluded). Returns a dict:
+    {price, note, market, swap_url, comparison, platform} — never raises.
+    """
+    side = str(side or token.get("side") or "BUY").upper()
+    contract = str(token.get("contract") or "")
+    out = {"price": None, "note": None, "market": {}, "swap_url": None,
+           "comparison": None, "platform": None}
     if arg_price is not None:
         try:
             p = float(str(arg_price).replace(",", "."))
             if p <= 0:
-                return None, "❌ السعر يجب أن يكون أكبر من 0."
-            return p, "يدوي"
+                out["note"] = "❌ السعر يجب أن يكون أكبر من 0."
+                return out
+            out["price"] = p
+            out["note"] = "يدوي"
+            return out
         except ValueError:
-            return None, "❌ السعر يجب أن يكون رقماً صحيحاً"
-    # ✅ Safe GeckoTerminal price fetch (TonAPI fallback inside) with logging
-    pool_addr, price = get_top_pool_and_price(token["contract"])
-    if not price:
+            out["note"] = "❌ السعر يجب أن يكون رقماً صحيحاً"
+            return out
+    if not contract:
+        out["note"] = "❌ لا يوجد عقد مرتبط بهذه العملة — أضف العقد أولاً."
+        return out
+    market = fetch_dex_market(contract, side)
+    out["market"] = market
+    best = market.get("best")
+    if not best:
         logger.warning(
-            "Trade price unavailable for %s (contract=%s, pool=%s) — see the "
-            "preceding _safe_get_pool_info warning for HTTP statuses/reason.",
-            token.get("name"), token.get("contract"), pool_addr,
+            "Trade price unavailable for %s (contract=%s) — platforms=%s reason=%s",
+            token.get("name"), contract, list((market.get("platforms") or {}).keys()),
+            market.get("reason"),
         )
-        return None, "❌ تعذر جلب السعر الحالي من GeckoTerminal/TonAPI — تحقق من العقد وأعد المحاولة."
-    return price, "سعر السوق الحالي"
+        out["note"] = "❌ تعذر جلب السعر من STON.fi/DeDust — تحقق من العقد أو انعدام السيولة وأعد المحاولة."
+        return out
+    out["price"] = float(best["price"])
+    out["platform"] = best.get("platform")
+    out["swap_url"] = best.get("swap_url")
+    out["comparison"] = market.get("comparison")
+    side_ar = market.get("side_ar") or ("أقل سعر" if side == "BUY" else "أعلى سعر")
+    out["note"] = f"سعر السوق ({side_ar}) — {out['platform']}"
+    if out["comparison"]:
+        out["note"] += f" | {out['comparison']}"
+    return out
+
+
+def _resolve_trade_price(token: dict, arg_price: str = None, side: str = None):
+    """Back-compat wrapper: return (price, source_note) or (None, error_message)."""
+    ctx = _get_trade_context(token, side=side, arg_price=arg_price)
+    return ctx["price"], ctx["note"]
 
 
 def save_conversation_token(data: dict) -> dict:
@@ -753,10 +846,12 @@ def _handle_record_trade(message: types.Message, side: str, cmd: str) -> None:
         _reply(message, f"❌ لا توجد عملة باسم <b>{html.escape(name)}</b>. اكتب /list.", MAIN_KEYBOARD)
         return
     arg_price = parts[2] if len(parts) >= 3 else None
-    price, note = _resolve_trade_price(token, arg_price)
+    ctx = _get_trade_context(token, side=side, arg_price=arg_price)
+    price, note = ctx["price"], ctx["note"]
     if price is None:
         _reply(message, note or "❌ تعذر جلب السعر.", MAIN_KEYBOARD)
         return
+    market = ctx.get("market") or {}
     if side == "BUY":
         st = _apply_buy(token, price)
         tiers = st.get("sell_tiers") or []
@@ -771,8 +866,21 @@ def _handle_record_trade(message: types.Message, side: str, cmd: str) -> None:
             f"🔴 <b>تم تسجيل البيع</b> - {html.escape(token['name'])}\n"
             f"السعر: <code>{price}</code> ({note})"
         )
+    footer = _market_footer(market)
+    if footer:
+        msg += f"\n{footer}"
     msg += f"\n\n📐 {build_levels_compact(token, ensure_state(token['name']), price)}"
     _reply(message, msg, MAIN_KEYBOARD)
+    if not arg_price:  # market-priced trades only (manual prices are the user's own)
+        notify_alert_site("trade", {
+            "action": side, "name": token.get("name"),
+            "contract": token.get("contract"), "price": price,
+            "platform": ctx.get("platform"),
+            "liquidity_usd": market.get("liquidity_usd"),
+            "holders_count": market.get("holders_count"),
+            "swap_url": ctx.get("swap_url"),
+            "comparison": ctx.get("comparison"),
+        })
 
 
 @bot.message_handler(commands=['setref'])
@@ -1321,6 +1429,379 @@ def _safe_fetch_holder_summary(contract: str) -> dict:
         return {}
 
 
+# ---- DEX market layer: STON.fi + DeDust ONLY (price + liquidity + swap links) ----
+STON_API_BASE = "https://api.ston.fi"
+DEDUST_API_BASE = "https://api.dedust.io"
+TON_NATIVE_ID = "TON"  # native TON id used literally by BOTH swap URLs
+USDT_TON_CONTRACT = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs"
+# Configurable liquidity-pull (rug) threshold: drop % vs last stored reading.
+LIQUIDITY_PULL_PCT = float(os.getenv("LIQUIDITY_PULL_PCT") or 45.0)
+# Cross-platform sanity: prices apart by more than this ratio → higher one is absurd.
+DEX_PRICE_OUTLIER_RATIO = 100.0
+_STON_POOLS_CACHE = {"ts": 0.0, "data": None}
+_TON_USD_CACHE = {"ts": 0.0, "price": None}
+_HOLDERS_CACHE = {}
+_DEX_CACHE_TTL = 300.0
+
+
+def _dex_get_json(url: str, timeout: float = 6.0):
+    """GET + .json() for DEX APIs — never raises, logs status only."""
+    try:
+        resp = requests.get(url, timeout=timeout)
+        if resp.status_code != 200:
+            logger.info("DEX/TONAPI HTTP %s for %s", resp.status_code, url.split("?")[0])
+            return None
+        return resp.json()
+    except Exception as e:
+        logger.warning("DEX fetch failed for %s: %s", url.split("?")[0], type(e).__name__)
+        return None
+
+
+def _fmt_usd(v) -> str:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "غير متوفرة"
+    if f >= 1:
+        return f"${f:,.0f}"
+    return f"${f:.6g}"
+
+
+def _ston_pools_cached():
+    """GET /v1/pools (list) with a short TTL cache — never raises (None = unknown)."""
+    now = time.time()
+    if _STON_POOLS_CACHE["data"] is not None and now - _STON_POOLS_CACHE["ts"] < _DEX_CACHE_TTL:
+        return _STON_POOLS_CACHE["data"]
+    data = _dex_get_json(f"{STON_API_BASE}/v1/pools")
+    pools = data.get("pool_list") if isinstance(data, dict) else None
+    if isinstance(pools, list):
+        _STON_POOLS_CACHE["data"] = pools
+        _STON_POOLS_CACHE["ts"] = now
+        return pools
+    return None  # unknown this round (previous cache kept if any)
+
+
+def _fetch_ton_usd():
+    """TON/USD via TonAPI rates (keyless) with TTL cache — never raises."""
+    now = time.time()
+    if _TON_USD_CACHE["price"] is not None and now - _TON_USD_CACHE["ts"] < _DEX_CACHE_TTL:
+        return _TON_USD_CACHE["price"]
+    data = _dex_get_json(f"{TONAPI_BASE_URL}/rates?tokens=ton&currencies=usd")
+    price = None
+    if isinstance(data, dict):
+        price = _extract_rates_usd(data.get("rates") or {}, "ton")
+    _TON_USD_CACHE["price"] = price
+    _TON_USD_CACHE["ts"] = now
+    return price
+
+
+def _fetch_holders_count(contract: str):
+    """Holders count from TonAPI /v2/jettons/{contract} — best effort, never raises."""
+    if not contract:
+        return None
+    now = time.time()
+    hit = _HOLDERS_CACHE.get(contract)
+    if hit and now - hit[0] < _DEX_CACHE_TTL:
+        return hit[1]
+    val = None
+    data = _dex_get_json(f"{TONAPI_BASE_URL}/jettons/{contract}")
+    if isinstance(data, dict):
+        raw = data.get("holders_count")
+        if raw is None and isinstance(data.get("jetton"), dict):
+            raw = data["jetton"].get("holders_count")
+        try:
+            val = int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            val = None
+    _HOLDERS_CACHE[contract] = (now, val)
+    return val
+
+
+def _build_swap_url(platform: str, token: str, counter: str, side: str = "SELL") -> str:
+    """Direct pair-swap link that auto-opens the ACTUAL pair (no homepage/search).
+
+    STON.fi: https://app.ston.fi/swap?ft=<pay>&tt=<receive>
+    DeDust:  https://dedust.io/swap/<pay>/<receive>
+    Native TON is the literal id 'TON' on both.
+    """
+    pay, recv = (counter, token) if str(side).upper() == "BUY" else (token, counter)
+    if platform == "STON.fi":
+        return f"https://app.ston.fi/swap?ft={pay}&tt={recv}"
+    return f"https://dedust.io/swap/{pay}/{recv}"
+
+
+def _fetch_ston_market(contract: str, side: str = "SELL") -> dict:
+    """STON.fi market: trusted USD price + summed live-pool liquidity + pair counter.
+    Excludes untrusted (blacklisted/fake/no-pools…) and dead (no live pools) tokens.
+    Never raises; {} when unusable."""
+    if not contract:
+        return {}
+    data = _dex_get_json(f"{STON_API_BASE}/v1/assets/{contract}")
+    if not isinstance(data, dict):
+        return {}
+    asset = data.get("asset") or {}
+    tags = {str(t) for t in (asset.get("tags") or [])}
+    bad_tags = {
+        "asset:blacklisted", "asset:suspicious", "asset:fake",
+        "asset:deprecated", "asset:no_pools", "asset:liquidity:no",
+    }
+    hits = sorted(tags & bad_tags)
+    if hits:
+        logger.info("STON.fi untrusted token %s tags=%s", contract[:12], hits)
+        return {}
+    price = _safe_float(asset.get("dex_price_usd"), None)
+    if price is None:
+        price = _safe_float(asset.get("third_party_price_usd"), None)
+    if price is None or price <= 0:
+        return {}
+    liquidity = None
+    counter = None
+    pools = _ston_pools_cached()
+    if isinstance(pools, list):
+        mine = [
+            p for p in pools
+            if isinstance(p, dict) and not p.get("deprecated")
+            and contract in (p.get("token0_address"), p.get("token1_address"))
+        ]
+        if not mine:
+            logger.info("STON.fi token %s has no live pools (dead/no liquidity)", contract[:12])
+            return {}
+        total = 0.0
+        best = None
+        best_tvl = -1.0
+        for p in mine:
+            tvl = _safe_float(p.get("lp_total_supply_usd"), 0.0) or 0.0
+            total += tvl
+            if tvl > best_tvl:
+                best, best_tvl = p, tvl
+        liquidity = total if total > 0 else None
+        if best:
+            if best.get("token0_address") == contract:
+                counter = best.get("token1_address")
+            else:
+                counter = best.get("token0_address")
+            counter = counter or TON_NATIVE_ID
+    return {
+        "platform": "STON.fi",
+        "price": price,
+        "liquidity_usd": liquidity,
+        "counter": counter or TON_NATIVE_ID,
+        "symbol": asset.get("symbol"),
+        "decimals": asset.get("decimals"),
+        "swap_url": _build_swap_url("STON.fi", contract, counter or TON_NATIVE_ID, side),
+    }
+
+
+def _fetch_dedust_market(contract: str, side: str = "SELL") -> dict:
+    """DeDust market: price from the deepest pool whose counter is USDT or TON
+    (nano reserves → human units → USD), liquidity ≈ 2× counter-side value.
+    Never raises; {} when no valued pool exists."""
+    if not contract:
+        return {}
+    pools = _dex_get_json(f"{DEDUST_API_BASE}/v2/pools")
+    if not isinstance(pools, list):
+        return {}
+    ton_usd = None
+    ton_usd_tried = False
+    best = None
+    for p in pools:
+        if not isinstance(p, dict):
+            continue
+        assets = p.get("assets") or []
+        if len(assets) != 2:
+            continue
+        idx = None
+        for i, a in enumerate(assets):
+            if isinstance(a, dict) and a.get("type") == "jetton" and a.get("address") == contract:
+                idx = i
+        if idx is None:
+            continue
+        c = 1 - idx
+        ca, ta = assets[c], assets[idx]
+        if ca.get("type") == "native":
+            counter_id = TON_NATIVE_ID
+            if not ton_usd_tried:
+                ton_usd = _fetch_ton_usd()
+                ton_usd_tried = True
+            counter_price = ton_usd
+        elif ca.get("type") == "jetton" and ca.get("address") == USDT_TON_CONTRACT:
+            counter_id = USDT_TON_CONTRACT
+            counter_price = 1.0
+        else:
+            continue  # exotic counter we cannot value in USD → skip pool
+        if not counter_price or counter_price <= 0:
+            continue
+        try:
+            c_dec = int((ca.get("metadata") or {}).get("decimals") or 0)
+            t_dec = int((ta.get("metadata") or {}).get("decimals") or 0)
+            reserves = p.get("reserves") or []
+            c_units = float(reserves[c]) / (10 ** c_dec)
+            t_units = float(reserves[idx]) / (10 ** t_dec)
+        except Exception:
+            continue
+        if c_units <= 0 or t_units <= 0:
+            continue
+        c_usd = c_units * counter_price
+        price = c_usd / t_units
+        if price <= 0:
+            continue
+        if best is None or c_usd > best["counter_usd"]:
+            best = {"price": price, "counter_usd": c_usd, "counter": counter_id,
+                    "pool_address": p.get("address")}
+    if best is None:
+        return {}
+    return {
+        "platform": "DeDust",
+        "price": best["price"],
+        "liquidity_usd": 2.0 * best["counter_usd"],
+        "counter": best["counter"],
+        "pool_address": best.get("pool_address"),
+        "swap_url": _build_swap_url("DeDust", contract, best["counter"], side),
+    }
+
+
+def fetch_dex_market(contract: str, side: str = "SELL") -> dict:
+    """Compare STON.fi + DeDust: adopted best price for `side` (BUY=min, SELL=max),
+    summed USD liquidity, holders_count and a two-platform comparison string.
+    Rejects price≤0, untrusted/dead platforms and absurd cross-platform outliers.
+    Never raises."""
+    out = {"contract": contract, "side": side, "platforms": {}, "valid": {},
+           "best": None, "liquidity_usd": None, "holders_count": None,
+           "comparison": None, "reason": None, "side_ar": None}
+    if not contract:
+        out["reason"] = "no contract"
+        return out
+    for fetcher in (_fetch_ston_market, _fetch_dedust_market):
+        try:
+            entry = fetcher(contract, side)
+        except Exception:
+            entry = {}
+            logger.warning("DEX fetch failed in %s for %s", fetcher.__name__, contract[:12], exc_info=True)
+        if isinstance(entry, dict) and isinstance(entry.get("price"), (int, float)) and entry["price"] > 0:
+            out["platforms"][entry["platform"]] = entry
+    valid = {
+        k: v for k, v in out["platforms"].items()
+        if v.get("liquidity_usd") is None or v["liquidity_usd"] > 0
+    }
+    out["valid"] = valid
+    if len(valid) >= 2:
+        prices = sorted(v["price"] for v in valid.values())
+        if prices[0] > 0 and prices[-1] / prices[0] > DEX_PRICE_OUTLIER_RATIO:
+            hi = max(valid, key=lambda k: valid[k]["price"])
+            logger.warning(
+                "DEX outlier rejected for %s: %s=$%.6g vs min=$%.6g (> %gx)",
+                contract[:12], hi, valid[hi]["price"], prices[0], DEX_PRICE_OUTLIER_RATIO)
+            valid.pop(hi, None)
+            out["valid"] = valid
+    if not valid:
+        out["reason"] = "no trusted price from STON.fi/DeDust"
+        return out
+    if str(side).upper() == "BUY":
+        best_key = min(valid, key=lambda k: valid[k]["price"])
+        side_ar = "أقل سعر"
+    else:
+        best_key = max(valid, key=lambda k: valid[k]["price"])
+        side_ar = "أعلى سعر"
+    out["best"] = dict(valid[best_key])
+    liqs = [v["liquidity_usd"] for v in valid.values() if v.get("liquidity_usd") is not None]
+    out["liquidity_usd"] = sum(liqs) if liqs else None
+    out["holders_count"] = _fetch_holders_count(contract)
+    if len(valid) >= 2:
+        out["comparison"] = " | ".join(f"{k}: ${v['price']:.6g}" for k, v in valid.items())
+    out["side_ar"] = side_ar
+    return out
+
+
+def _market_footer(market: dict) -> str:
+    """HTML footer for replies/alerts: auto pair-swap link + platform comparison
+    + liquidity/holders indicator."""
+    if not market:
+        return ""
+    lines = []
+    best = market.get("best") or {}
+    url, plat = best.get("swap_url"), best.get("platform")
+    if url and plat:
+        lines.append(
+            f'🔗 <a href="{html.escape(str(url), quote=True)}">افتح الزوج تلقائياً على {html.escape(str(plat))}</a>'
+        )
+    comp = market.get("comparison")
+    if comp:
+        lines.append(f"📊 مقارنة المنصات: {html.escape(str(comp))}")
+    liq = market.get("liquidity_usd")
+    if liq is not None:
+        lines.append(f"💧 إجمالي السيولة: {_fmt_usd(liq)}")
+    holders = market.get("holders_count")
+    if holders is not None:
+        try:
+            lines.append(f"👥 عدد الحامليين: {int(holders):,}")
+        except (TypeError, ValueError):
+            pass
+    return "\n".join(lines)
+
+
+def notify_alert_site(event: str, payload: dict = None) -> bool:
+    """Optional isolated webhook (non-blocking, short timeout, tight try/except).
+
+    Reads ALERT_SITE_WEBHOOK_URL / ALERT_SITE_WEBHOOK_TOKEN from env at call time.
+    URL unset → silent no-op (False). Never raises, never blocks the bot.
+    """
+    try:
+        url = (os.getenv("ALERT_SITE_WEBHOOK_URL") or "").strip()
+        if not url:
+            return False
+        token = (os.getenv("ALERT_SITE_WEBHOOK_TOKEN") or "").strip()
+        body = {"event": event, "ts": int(time.time()), "source": "ton-trading-alerts"}
+        if isinstance(payload, dict):
+            for k, v in payload.items():
+                if v is not None:
+                    body[k] = v
+
+        def _post():
+            try:
+                headers = {"Content-Type": "application/json"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                requests.post(url, json=body, headers=headers, timeout=3)
+            except Exception:
+                logger.debug("ALERT_SITE webhook post failed", exc_info=True)
+
+        threading.Thread(target=_post, daemon=True).start()
+        return True
+    except Exception:
+        return False
+
+
+def _update_token_market_fields(contract: str, liquidity_usd=None, holders_count=None) -> None:
+    """Persist last liquidity / holders onto the token dict in tokens.json (best effort)."""
+    try:
+        if not contract:
+            return
+        toks = load_tokens()
+        changed = False
+        for t in toks:
+            if str(t.get("contract") or "") != contract:
+                continue
+            try:
+                new_liq = float(liquidity_usd) if liquidity_usd else 0.0
+                if new_liq > 0 and abs(_safe_float(t.get("last_liquidity_usd"), 0.0) - new_liq) > 0.01:
+                    t["last_liquidity_usd"] = new_liq
+                    changed = True
+            except (TypeError, ValueError):
+                pass
+            if holders_count is not None:
+                try:
+                    new_h = int(holders_count)
+                    if t.get("holders_count") != new_h:
+                        t["holders_count"] = new_h
+                        changed = True
+                except (TypeError, ValueError):
+                    pass
+        if changed:
+            save_tokens(toks)
+    except Exception:
+        logger.warning("Failed updating token market fields for %s", contract[:12], exc_info=True)
+
+
 # ============ Alert message builders (HTML) ============
 
 def build_market_context(token, state, pool_info) -> str:
@@ -1418,6 +1899,18 @@ def build_levels_compact(token, state, price) -> str:
         parts.append(f"📈 {change:+.2f}% من المرجع")
     if state.get("trail_active"):
         parts.append("🐘 تراجع بعد الربح: مفعّل")
+    liq = _safe_float(state.get("last_liquidity_usd"))
+    if liq > 0:
+        note = " ⚠️ سيولة منخفضة" if liq < float(MIN_LIQUIDITY_USD_DEFAULT or 0) else ""
+        parts.append(f"💧 {_fmt_usd(liq)}{note}")
+    else:
+        parts.append("💧 سيولة: غير متوفرة ⚠️")
+    try:
+        holders = state.get("holders_count")
+        if holders is not None:
+            parts.append(f"👥 {int(holders):,}")
+    except (TypeError, ValueError):
+        pass
     return " | ".join(parts) if parts else "— لا توجد مستويات محددة —"
 
 
@@ -1475,7 +1968,7 @@ def _apply_sell(token: dict, price: float) -> dict:
     return st
 
 
-def evaluate_tiered_levels(token, state, price, now, pool_info=None) -> bool:
+def evaluate_tiered_levels(token, state, price, now, pool_info=None, market=None) -> bool:
     """Evaluate tiered sell levels, buy-dip, trailing-profit and post-sell
     pullback alerts. Sends at most one alert per TIER_COOLDOWN_PERIOD.
 
@@ -1489,18 +1982,31 @@ def evaluate_tiered_levels(token, state, price, now, pool_info=None) -> bool:
     ref = _safe_float(state.get("buy_ref"))
     side = state.get("last_trade_side")
     sent = False
+    market = market or {}
 
     def _alert(title: str, body: str) -> bool:
         nonlocal sent
         if not _level_cooldown_ok(state, now):
             return False
+        footer = _market_footer(market)
         msg = (
             f"{title}\n\n{body}\n\n"
             f"📐 المستويات: {build_levels_compact(token, state, price)}"
+            + (f"\n{footer}" if footer else "")
         )
         if send_telegram(msg):
             _mark_level_alert(state, now)
             sent = True
+            best = market.get("best") or {}
+            notify_alert_site("price_alert", {
+                "type": "level", "title": title, "name": name,
+                "contract": token.get("contract"), "price": price,
+                "liquidity_usd": market.get("liquidity_usd"),
+                "holders_count": market.get("holders_count"),
+                "swap_url": best.get("swap_url"),
+                "platform": best.get("platform"),
+                "comparison": market.get("comparison"),
+            })
             return True
         return False
 
@@ -1625,15 +2131,31 @@ def _build_levels_message(name: str) -> str:
     liquidity = _safe_float(st.get("last_liquidity_usd"))
     if liquidity > 0:
         lines.append(f"💧 آخر سيولة معروفة: ${liquidity:,.0f}")
+        if liquidity < float(MIN_LIQUIDITY_USD_DEFAULT or 0):
+            lines.append("⚠️ تحذير: سيولة منخفضة")
+    else:
+        lines.append("💧 السيولة: غير متوفرة ⚠️")
+    holders = st.get("holders_count")
+    try:
+        if holders is not None and int(holders) >= 0:
+            lines.append(f"👥 عدد الحامليين: {int(holders):,}")
+        else:
+            lines.append("👥 عدد الحامليين: غير متوفر")
+    except (TypeError, ValueError):
+        lines.append("👥 عدد الحامليين: غير متوفر")
     dex_name = st.get("last_dex_name")
     if dex_name:
         lines.append(f"🏦 المصدر: {html.escape(str(dex_name))}")
 
-    price, note = _resolve_trade_price(token)
+    ctx = _get_trade_context(token)
+    price, note = ctx["price"], ctx["note"]
     if price:
         lines.append(f"💱 السعر الحالي: <code>{price}</code> ({note})")
     else:
         lines.append(f"💱 السعر الحالي: {note or 'غير متاح'}")
+    footer = _market_footer(ctx.get("market") or {})
+    if footer:
+        lines.append(footer)
 
     now = int(time.time())
     last_alert = _safe_float(st.get("levels_alert_ts"))
@@ -1887,12 +2409,15 @@ def handle_free_text(message: types.Message):
             user_states.pop(chat_id, None)
             _reply(message, "❌ لم يتم العثور على العملة.", MAIN_KEYBOARD)
             return
-        price, note = _resolve_trade_price(token)
+        trade_side = "BUY" if text == SIDE_BUY else "SELL"
+        ctx = _get_trade_context(token, side=trade_side)
+        price, note = ctx["price"], ctx["note"]
         if price is None:
             user_states.pop(chat_id, None)
             _reply(message, note or "❌ تعذر جلب السعر الحالي.", MAIN_KEYBOARD)
             return
-        if text == SIDE_BUY:
+        market = ctx.get("market") or {}
+        if trade_side == "BUY":
             st = _apply_buy(token, price)
             result = (
                 f"🟢 <b>تم تسجيل شراء</b> {html.escape(token.get('name', ''))} عند <code>{price}</code> ({note})\n"
@@ -1903,9 +2428,21 @@ def handle_free_text(message: types.Message):
             result = (
                 f"🔴 <b>تم تسجيل بيع</b> {html.escape(token.get('name', ''))} عند <code>{price}</code> ({note})"
             )
+        footer = _market_footer(market)
+        if footer:
+            result += f"\n{footer}"
         user_states.pop(chat_id, None)
         result += f"\n\n📐 {build_levels_compact(token, ensure_state(token.get('name')), price)}"
         _reply(message, result, MAIN_KEYBOARD)
+        notify_alert_site("trade", {
+            "action": trade_side, "name": token.get("name"),
+            "contract": token.get("contract"), "price": price,
+            "platform": ctx.get("platform"),
+            "liquidity_usd": market.get("liquidity_usd"),
+            "holders_count": market.get("holders_count"),
+            "swap_url": ctx.get("swap_url"),
+            "comparison": ctx.get("comparison"),
+        })
         return
 
     # ---- Conversation: reset peak + levels ----
