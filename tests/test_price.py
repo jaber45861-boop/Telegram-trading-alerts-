@@ -68,11 +68,22 @@ class Resp:
 # per-endpoint behaviour, reset per scenario
 GECKO = {}    # "token" / "pools" -> (status, payload)
 TONAPI = {}   # "jetton" / "rates" / "chart" -> (status, payload)
+STON = {}     # "asset" / "pools" -> (status, payload)   [api.ston.fi]
+DEDUST = {}   # "pools" -> (status, payload)             [api.dedust.io]
 GETS = []     # every URL requested
 
 
 def fake_get(url, *a, **k):
     GETS.append(url)
+    if "api.ston.fi" in url and "/v1/assets/" in url:
+        status, payload = STON.get("asset", (404, {}))
+        return Resp(status, payload)
+    if "api.ston.fi" in url and "/v1/pools" in url:
+        status, payload = STON.get("pools", (404, {}))
+        return Resp(status, payload)
+    if "api.dedust.io" in url and "/v2/pools" in url:
+        status, payload = DEDUST.get("pools", (404, {}))
+        return Resp(status, payload)
     if "/pools" in url:
         status, payload = GECKO.get("pools", (404, {}))
         return Resp(status, payload)
@@ -94,10 +105,16 @@ def fake_get(url, *a, **k):
 bot_module.requests.get = fake_get
 
 
-def reset(gecko=None, tonapi=None):
+def reset(gecko=None, tonapi=None, ston=None, dedust=None):
     GECKO.clear(); GECKO.update(gecko or {})
     TONAPI.clear(); TONAPI.update(tonapi or {})
+    STON.clear(); STON.update(ston or {})
+    DEDUST.clear(); DEDUST.update(dedust or {})
     GETS.clear()
+    # module-level DEX caches must not leak between scenarios
+    bot_module._STON_POOLS_CACHE.update(ts=0.0, data=None)
+    bot_module._TON_USD_CACHE.update(ts=0.0, price=None)
+    bot_module._HOLDERS_CACHE.clear()
 
 
 VICX = "EQDVeLPpX51gUp-42otm3l0cqUkBsNHEt5Cbuy53CA3pkH76"   # default token contract
@@ -274,7 +291,7 @@ check("LOG: pools seen reported", has_log(logging.WARNING, "pools seen=0"), "")
 token = {"name": "VICX", "contract": VICX}
 price, note = bot_module._resolve_trade_price(token)
 check("resolve returns None", price is None, (price, note))
-check("user message mentions both sources", "GeckoTerminal/TonAPI" in note, note)
+check("user message mentions both DEX sources", "STON.fi/DeDust" in note, note)
 check("LOG: trade warning has contract",
       has_log(logging.WARNING, "Trade price unavailable for VICX") and
       has_log(logging.WARNING, VICX), "")
@@ -340,12 +357,21 @@ def dispatch(chat_id, text):
     bot_module.bot.process_new_updates([update])
 
 
-# Production-like: Gecko 404, jetton 200 WITHOUT price (as in the HF logs),
-# but /rates answers with the real rates.<addr>.prices.USD shape
+# Production-like: Gecko 404 + jetton without price, but STON.fi answers
+# (dex_price_usd + live pool) → the DEX layer adopts it and builds the
+# auto pair-swap link (app.ston.fi/swap?ft=…&tt=…)
 reset(gecko={"token": (404, {}), "pools": (404, {})},
       tonapi={"jetton": (200, {"address": "0:x", "price": None,
                                 "jetton": {"name": "VICX"}}),
-              "rates": (200, {"rates": {VICX: {"prices": {"USD": 0.0042}}}})})
+              "rates": (200, {"rates": {VICX: {"prices": {"USD": 0.0042}}}})},
+      ston={"asset": (200, {"asset": {"contract_address": VICX,
+                                      "symbol": "VICX", "decimals": 9,
+                                      "dex_price_usd": "0.0042", "tags": []}}),
+            "pools": (200, {"pool_list": [
+                {"address": "SP1", "token0_address": VICX,
+                 "token1_address": "TON", "lp_total_supply_usd": "250000",
+                 "deprecated": False},
+            ]})})
 
 mark = len(replies)
 dispatch(777, "🎯 شراء / بيع")
@@ -360,8 +386,12 @@ check("VICX → side keyboard", any("اختر العملية" in t for t in r), 
 mark = len(replies)
 dispatch(777, "🔴 بيع")
 r = [x["text"] for x in replies[mark:]]
-check("sell succeeds with TonAPI price",
+check("sell succeeds with DEX price",
       any("تم تسجيل بيع" in t and "0.0042" in t for t in r), r)
+check("winning platform shown in reply",
+      any("STON.fi" in t for t in r), r)
+check("auto pair swap link in reply",
+      any("app.ston.fi/swap?ft=" in t for t in r), r)
 check("trade state cleared", "777" not in bot_module.user_states,
       list(bot_module.user_states))
 
