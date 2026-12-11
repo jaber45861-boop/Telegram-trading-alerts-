@@ -138,6 +138,7 @@ npm run test:browser
 - GeckoTerminal — أسعار السوق، العملات الرائجة، والشموع.
 - DexScreener — بحث عن العناوين.
 - STON.fi — عرض السعر (quote) والـ Router/Proxy.
+- stonfi-ring-alerts (اختياري) — عبر `RING_ALERT_WEBHOOK` + `RING_ALERT_SECRET`: يُرسَل POST لكل إشارة BUY/SELL/SIGN_REQUEST ويشمل `url`/`link` لرابط التنفيذ/التوقيع.
 
 التطبيق لا يجمع أو يخزن بيانات حساسة على الخادم؛ كل invoke يحدث من متصفح المستخدم.
 

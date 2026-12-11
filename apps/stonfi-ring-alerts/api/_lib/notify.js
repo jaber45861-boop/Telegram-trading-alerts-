@@ -16,6 +16,14 @@ function fmtPrice(p) {
 
 export function buildMessage(event) {
   const meta = directionMeta(event.direction)
+  // Sign requests (from ton-meme-trader) are not directional — own title.
+  if (event.type === 'SIGN_REQUEST') {
+    return {
+      title: `✍️ ${event.symbol || event.name || 'طلب توقيع'}`,
+      message: String(event.status || 'بانتظار توقيع المحفظة'),
+      meta: { arrow: '✍️', tag: 'lock,hand', ar: 'توقيع' }
+    }
+  }
   const change = event.changePct != null ? `${event.changePct > 0 ? '+' : ''}${event.changePct.toFixed(2)}%` : ''
   const title = `${meta.arrow} ${event.symbol || event.name || 'تنبيه'} — ${meta.ar}`
   const message = `${event.name || event.symbol} | السعر ${fmtPrice(event.price)} | ${change}`.trim()
@@ -84,20 +92,30 @@ function configureVapid() {
   return { subject, publicKey: pub, privateKey: priv }
 }
 
+/**
+ * Build the Web Push (and notification) payload for an alert.
+ * `url` carries the target execution/sign URL so the Service Worker can
+ * open it from the notification action "التوجه للتنفيذ" — falls back to
+ * '/' when the event carries none.
+ */
+export function buildPushPayload(event) {
+  const { title, message } = buildMessage(event)
+  return {
+    title,
+    body: message,
+    tag: 'stonfi-' + (event.symbol || 'alert'),
+    url: typeof event.url === 'string' && event.url ? event.url : '/',
+    direction: event.direction
+  }
+}
+
 export async function sendWebPush(subscriptions, event) {
   const conf = configureVapid()
   if (!conf || !Array.isArray(subscriptions) || subscriptions.length === 0) {
     return { channel: 'webpush', ok: false, skipped: true }
   }
   webpush.setVapidDetails(conf.subject, conf.publicKey, conf.privateKey)
-  const { title, message, meta } = buildMessage(event)
-  const payload = JSON.stringify({
-    title,
-    body: message,
-    tag: 'stonfi-' + (event.symbol || 'alert'),
-    url: '/',
-    direction: event.direction
-  })
+  const payload = JSON.stringify(buildPushPayload(event))
   const results = await Promise.allSettled(
     subscriptions.map((sub) =>
       webpush

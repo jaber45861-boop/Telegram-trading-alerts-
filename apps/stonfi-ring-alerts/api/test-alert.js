@@ -22,6 +22,7 @@ export default async function handler(req, res) {
     price: body.price != null ? Number(body.price) : 1.234,
     baselinePrice: body.price != null ? Number(body.price) : 1.0,
     changePct: body.changePct != null ? Number(body.changePct) : 5.0,
+    url: typeof body.url === 'string' && /^https?:\/\//.test(body.url) ? body.url : '/',
     triggeredAt: new Date().toISOString()
   }
 
