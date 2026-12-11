@@ -1,0 +1,13 @@
+# TON ZERO API — runtime dependencies.
+#
+# The API is standard-library only: every module under ton_zero/ imports nothing
+# outside the Python 3.11+ standard library. This file therefore installs
+# nothing, and `pip install -r requirements.txt` is a successful no-op.
+#
+# Optional, not installed by default: Google's maintained verifier can check
+# Google ID token signatures locally instead of calling Google's tokeninfo
+# endpoint. If you enable Google sign-in, you may add it on top of this file:
+#   google-auth>=2.30
+#
+# No payment, wallet, TON SDK or web-framework package is used or wanted here:
+# there is no code path that can sign or send a transaction.

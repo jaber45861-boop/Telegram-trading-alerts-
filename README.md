@@ -54,46 +54,34 @@ python bot.py
 
 ```
 
-## 🔐 فحص سلامة المحفظة المرتبطة (tonzero_verify)
+## 🔐 فحص سلامة المحفظة المرتبطة (tonverify/v1)
 
-وحدة معزولة `tonzero_verify.py` تفحص حالة/سلامة المحفظة المرتبطة عبر خدمة
-`tonzero_verify` الخاصة بك، وتُعرض النتيجة بأمر `/verify` داخل البوت (وكذلك
-تنبيه واحد عند الانتقال إلى حالة مخاطر من خلفية المراقبة).
+الخدمة والعميل مadopted رسمياً من مشروع TON-Meme-Trader
+(`integrations/ton_bot`) — العقد الكامل في **`WALLET_VERIFY.md`**:
 
-### المتغيرات (كلها اختيارية — الميزة مغلقة افتراضيًا)
+- الخدمة: `api/verify.js` (جذر) — تحقق TEP-64 محلي + tonapi.io + خانة AML،
+  حكم `clean|caution|high_risk|unknown` مع مصدر لكل فحص، السر **إلزامي**
+  (بلا `VERIFY_SHARED_SECRET` تعيد `503`).
+- العميل: `tonzero_verify.py` — `WalletVerifyClient` (stdlib فقط): كاش 5 دقائق،
+  قاطع دائرة، نسخة قديمة معلَّمة، لا يرفع استثناءً أبدًا، ويرفض أي رد بلا
+  `schema`/مصادر. لا براءة بلا مصدر AML موثوق.
+- يُعرض بأمر `/verify`، ويُلحق برسائل التنبيه عبر `summary_lines()`، وفحص خلفي
+  كل 15 دقيقة يُنبّه عند `high_risk` فقط.
 
 | المتغير | الوصف |
 |---|---|
-| `TON_VERIFY_ENABLED` | `1` / `true` / `yes` لتفعيل الميزة |
-| `TON_VERIFY_URL` | نقطة نهاية الخدمة — قد تحتوي على placeholder حرفي `{wallet}`، وإلا يُرسل المحفظة كمعامل `wallet` |
-| `TON_VERIFY_SECRET` | رمز مصادقة اختياري → يُرسل فقط في ترويسة `Authorization: Bearer` (لا يظهر أبدًا في الرسائل/السجلات) |
-| `TON_VERIFY_WALLET` | عنوان محفظة واحدة، و/أو |
-| `TON_VERIFY_WALLETS` | قائمة محفظات مفصولة بفواصل (الحد الأقصى 10) |
-
-### قواعد الأمان
-
-- **لا يعطّل أبدًا:** كل الاستدعاءات داخل `try/except` مزدوج (الوحدة + نقطة
-  الربط في `bot.py`) — خطأ/مهلة/تعطّل الخدمة لا يوقف حلقة المراقبة أو
-  التنبيهات أو الأوامر.
-- **لا حكم براءة تام:** عبارة «سليم» المؤهلة تظهر فقط عند وجود `trusted=true`
-  أو مصدر AML موثوق؛ وإلا تُعرض «لا توجد إشارات مخاطر ظاهرة … هذا ليس حكم
-  براءة».
-- الميزة **مغلقة افتراضيًا**؛ وحدة غير مرفوعة (`tonzero_verify.py` مفقودة)
-  → تحذير في السجل والبوت يستمر بالعمل.
-
-### شكل الاستجابة المتوقع (المحلل يتسامح مع الأسماء البديلة)
-
-```json
-{"wallet": "EQ...", "verdict": "clean|risk|unknown", "source": "...",
- "trusted": true, "risk_score": 12, "details": "..."}
-```
-
-بدائل مقبولة: `status|result|risk_level` → verdict، `provider|aml_source` →
-source، `score` → risk_score، `message|reason` → details (ويُقبل مصفوفة JSON
-يُؤخذ أول عنصر منها).
+| `TON_VERIFY_ENABLED` | `1` لتفعيل الميزة (معطّل افتراضيًا) |
+| `TON_VERIFY_URL` | الرابط الكامل `https://<host>/api/verify` (https فقط) |
+| `TON_VERIFY_SECRET` | نفس قيمة `VERIFY_SHARED_SECRET` في الخدمة |
+| `TON_VERIFY_WALLET` / `TON_VERIFY_WALLETS` | محفظة أو حتى 5 محافظ بفواصل |
+| `TON_VERIFY_TIMEOUT` | مهلة الطلب بالثواني (افتراضي 4) |
+| `TON_VERIFY_CACHE_TTL` / `TON_VERIFY_STALE_TTL` | كاش الرد / سماحية النسخة القديمة (300 / 3600) |
+| `TON_VERIFY_MAX_FAILURES` / `TON_VERIFY_COOLDOWN` | قاطع الدائرة (3 / 600) |
+| `TON_VERIFY_ALLOW_HTTP` | `1` للتطوير المحلي فقط |
 
 ### الاختبارات
 
 ```bash
-python tests/test_tonzero_verify.py
+python3 tests/test_tonzero_verify.py   # عميل WalletVerifyClient (31)
+node tests/verify.test.mjs             # الخدمة tonverify/v1 (25)
 ```

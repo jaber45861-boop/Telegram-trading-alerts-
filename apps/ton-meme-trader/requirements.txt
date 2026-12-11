@@ -1,0 +1,7 @@
+# TON ZERO runs on the Python standard library only.
+#
+# Optional: install Google's maintained verifier to check Google ID token
+# signatures locally instead of using Google's tokeninfo endpoint.
+#   google-auth>=2.30
+#
+# Nothing is required here today, so `pip install -r requirements.txt` is a no-op.

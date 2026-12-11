@@ -1,455 +1,385 @@
-"""Offline tests for tonzero_verify + its isolated bot.py wiring.
+"""اختبارات وحدة تحقق المحفظة للبوت — بلا شبكة إطلاقاً.
 
-Covers: disabled-by-default, config errors, clean/risk/unknown verdicts,
-the "no acquittal without a trusted AML source" honesty rule, timeout /
-HTTP / bad-JSON / exception-matrix isolation (never raises), multi-wallet
-config, {wallet} URL substitution, bearer header without secret leakage,
-and the bot-side integration: /verify handler registered, help text,
-and _tonverify_tick() that can never break the monitoring loop (no-op when
-disabled/missing, swallows failures, alerts only on a risk transition).
-
-Run: python tests/test_tonzero_verify.py   (no network; mocks all HTTP)
+التشغيل من جذر مستودع البوت:
+    python3 -m unittest discover -s tests -p "test_tonzero_verify.py" -v
+أو مباشرة:
+    python3 tests/test_tonzero_verify.py
 """
+
+from __future__ import annotations
+
+import json
+import logging
 import os
 import sys
-import tempfile
-import time
-
-TMP = tempfile.mkdtemp(prefix="tv_")
-os.environ["BOT_TOKEN"] = "123456789:TESTTOKEN"
-os.environ["CHAT_ID"] = "777"
-os.environ["STORAGE_FILE"] = os.path.join(TMP, "tokens.json")
-os.environ["STATE_FILE"] = os.path.join(TMP, "state.json")
-for _k in (
-    "TON_VERIFY_ENABLED",
-    "TON_VERIFY_URL",
-    "TON_VERIFY_SECRET",
-    "TON_VERIFY_WALLET",
-    "TON_VERIFY_WALLETS",
-):
-    os.environ.pop(_k, None)
+import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import requests  # noqa: E402
-import tonzero_verify as tv  # noqa: E402
-import bot as bot_module  # noqa: E402
+from tonzero_verify import (  # noqa: E402
+    SCHEMA,
+    WalletVerifyClient,
+    normalize_ton_address,
+    parse_wallet_list,
+)
 
-failures = []
-
-
-def check(name, cond, detail=""):
-    if cond:
-        print(f"  ok   {name}")
-    else:
-        failures.append(name)
-        print(f"  FAIL {name} {detail}")
+VALID = "EQB3ncyBUTjZUA5EnFKR5_EnOMI9V1tTEAAPaiU71gc4TiUt"
+CORRUPT = "EQB3ncyBUTjZUA5EnFKR5_EnOMI9V1tTEAAPaiU71gc4TiUA"
+RAW = normalize_ton_address(VALID)
 
 
-class FakeResp:
-    def __init__(self, status=200, payload=None, text=""):
-        self.status_code = status
-        self._payload = payload
-        self.text = text
+# --------------------------------------------------------------------------- #
+# أدوات
+# --------------------------------------------------------------------------- #
 
-    def json(self):
-        if isinstance(self._payload, Exception):
-            raise self._payload
-        return self._payload
+def _quiet_logger() -> logging.Logger:
+    logger = logging.getLogger("test.verify")
+    logger.handlers = [logging.NullHandler()]
+    logger.propagate = False
+    logger.setLevel(logging.CRITICAL)
+    return logger
 
 
-class FakeHTTP:
-    """Stands in for requests.get inside tonzero_verify (monkeypatched)."""
+class Clock:
+    def __init__(self, start: float = 1_000.0) -> None:
+        self.value = start
 
-    def __init__(self, resp=None, exc=None):
-        self.resp = resp
-        self.exc = exc
-        self.calls = []
+    def __call__(self) -> float:
+        return self.value
 
-    def get(self, url, params=None, headers=None, timeout=None):
-        self.calls.append(
-            {"url": url, "params": params, "headers": dict(headers or {}), "timeout": timeout}
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
+class Transport:
+    """نقل مزيّف: يعيد ردوداً متتابعة ويسجّل كل استدعاء."""
+
+    def __init__(self, *replies) -> None:
+        self.replies = list(replies)
+        self.calls: list[dict] = []
+
+    def __call__(self, url, headers, timeout):
+        self.calls.append({"url": url, "headers": dict(headers), "timeout": timeout})
+        reply = self.replies[0] if len(self.replies) == 1 else self.replies.pop(0)
+        return reply
+
+
+def ok(payload: dict):
+    return (200, json.dumps(payload).encode("utf-8"), None)
+
+
+def http(status: int, body: dict | None = None):
+    return (status, json.dumps(body or {}).encode("utf-8"), None)
+
+
+def timeout():
+    return (None, None, "timeout")
+
+
+def provider_source(name: str = "tonapi.io") -> dict:
+    return {"name": name, "url": "https://tonapi.io/v2/accounts/x", "fetched_at": 1_000_000, "kind": "provider"}
+
+
+def make_payload(address: str = RAW, verdict: str = "clean", *, missing=None, aml_status="unavailable"):
+    checks = [
+        {"id": "address", "status": "ok",
+         "source": {"name": "local/tep64", "url": None, "fetched_at": 1_000_000, "kind": "computed"},
+         "detail": {"workchain": 0}},
+        {"id": "account", "status": "ok", "source": provider_source(),
+         "detail": {"is_wallet": True, "is_scam": False, "flags": []}},
+        {"id": "jetton_verification", "status": "ok", "source": provider_source(),
+         "detail": {"holdings": 1, "counts": {"whitelist": 1, "blacklist": 0, "none": 0, "unknown": 0},
+                    "flags": []}},
+        {"id": "aml", "status": aml_status, "source": None,
+         "detail": {"reason": "no_aml_provider_configured"}},
+    ]
+    coverage = [check["id"] for check in checks if check["status"] != "unavailable"]
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "scope": "wallet",
+        "address": address,
+        "verdict": verdict,
+        "confidence": "high" if verdict in {"clean", "high_risk"} else "medium",
+        "missing": list(missing or []),
+        "coverage": coverage,
+        "checks": checks,
+        "facts": {"is_scam": False},
+        "as_of": 1_000_000,
+        "disclaimer": "…",
+        "cache": {"hit": False, "ttl_seconds": 300},
+    }
+
+
+def build_client(transport, clock, **overrides) -> WalletVerifyClient:
+    defaults = dict(
+        enabled=True,
+        url="https://verify.example.test/api/verify",
+        secret="s3cret-value",
+        timeout=2.0,
+        cache_ttl=300.0,
+        stale_ttl=3600.0,
+        max_failures=3,
+        cooldown=600.0,
+        transport=transport,
+        clock=clock,
+        logger=_quiet_logger(),
+    )
+    defaults.update(overrides)
+    return WalletVerifyClient(**defaults)
+
+
+# --------------------------------------------------------------------------- #
+# الاختبارات
+# --------------------------------------------------------------------------- #
+
+class AddressTests(unittest.TestCase):
+    def test_valid_friendly(self):
+        self.assertRegex(RAW or "", r"^0:[0-9a-f]{64}$")
+
+    def test_corrupt_checksum(self):
+        self.assertIsNone(normalize_ton_address(CORRUPT))
+        self.assertIsNone(normalize_ton_address(VALID.replace("E", "U", 1)))
+
+    def test_raw_forms(self):
+        hexa = "ab" * 32
+        self.assertEqual(normalize_ton_address(f"0:{hexa}"), f"0:{hexa}")
+        self.assertEqual(normalize_ton_address(f"-1:{hexa}"), f"-1:{hexa}")
+        self.assertEqual(normalize_ton_address(f"0x{hexa}"), f"0:{hexa}")
+
+    def test_garbage(self):
+        for value in ("", "hello", "EQ", None, 42, VALID + "00"):
+            self.assertIsNone(normalize_ton_address(value), value)
+
+
+class WalletListTests(unittest.TestCase):
+    def test_parse_mixed_forms(self):
+        wallets = parse_wallet_list(f"{VALID}, 0:{'ab' * 32} {CORRUPT}")
+        self.assertEqual(wallets, (RAW, f"0:{'ab' * 32}"))
+
+    def test_cap_five(self):
+        raw = ",".join(f"0:{index:02x}" + "ab" * 31 for index in range(8))
+        self.assertEqual(len(parse_wallet_list(raw)), 5)
+
+    def test_check_wallets_empty_never_calls_network(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock())
+        self.assertEqual(client.check_wallets(), ())
+        self.assertEqual(client.summary_lines(), ())
+        self.assertEqual(transport.calls, [])
+
+    def test_check_wallets_skips_invalid_and_dedupes(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock())
+        verdicts = client.check_wallets([VALID, CORRUPT, VALID])
+        self.assertEqual(len(verdicts), 2)
+        self.assertIsNone(verdicts[0].error)
+        self.assertEqual(verdicts[1].error, "invalid_address")
+        self.assertEqual(len(transport.calls), 1, "الكاش يجب أن يمنع طلباً مكرراً")
+
+
+class ClientTests(unittest.TestCase):
+    def test_disabled_never_calls_network(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock(), enabled=False)
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "unknown")
+        self.assertEqual(verdict.error, "disabled")
+        self.assertEqual(transport.calls, [])
+        self.assertIn("متوقفة", verdict.format_line())
+
+    def test_not_configured(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock(), url="")
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.error, "not_configured")
+        self.assertEqual(transport.calls, [])
+
+    def test_invalid_address_never_calls_network(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock())
+        verdict = client.check(CORRUPT)
+        self.assertEqual(verdict.error, "invalid_address")
+        self.assertEqual(transport.calls, [])
+
+    def test_clean_carries_sources(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "clean")
+        self.assertTrue(verdict.is_clean)
+        self.assertTrue(verdict.sources)
+        self.assertIn("tonapi.io", verdict.sources_label())
+        self.assertIn("لا ملاحظات", verdict.format_line())
+        self.assertIn("بلا فحص AML", verdict.format_line())
+
+    def test_unknown_is_not_safe(self):
+        transport = Transport(ok(make_payload(verdict="unknown", missing=["aml"])))
+        client = build_client(transport, Clock())
+        verdict = client.check(VALID)
+        line = verdict.format_line()
+        self.assertEqual(verdict.verdict, "unknown")
+        self.assertFalse(verdict.is_clean)
+        self.assertIn("غير مُتحقَّق", line)
+        self.assertIn("لا تُعتبر آمنة", line)
+        self.assertNotIn("لا ملاحظات", line)
+
+    def test_high_risk_shows_flags(self):
+        payload = make_payload(verdict="high_risk")
+        payload["checks"][1]["status"] = "fail"
+        payload["checks"][1]["detail"]["flags"] = ["is_scam"]
+        client = build_client(Transport(ok(payload)), Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "high_risk")
+        self.assertIn("is_scam", verdict.format_line())
+        self.assertIn("مخاطر", verdict.format_line())
+
+    def test_missing_schema_rejected(self):
+        payload = make_payload()
+        payload.pop("schema")
+        client = build_client(Transport(ok(payload)), Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "unknown")
+        self.assertEqual(verdict.error, "schema_mismatch")
+
+    def test_check_without_source_rejected(self):
+        payload = make_payload()
+        payload["checks"][1]["source"] = None  # فحص ناجح بلا مصدر
+        client = build_client(Transport(ok(payload)), Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.error, "missing_source")
+
+    def test_address_mismatch_rejected(self):
+        payload = make_payload(address="0:" + "11" * 32)
+        payload["checks"][0]["status"] = "ok"
+        client = build_client(Transport(ok(payload)), Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.error, "address_mismatch")
+
+    def test_clean_with_missing_rejected(self):
+        payload = make_payload(verdict="clean", missing=["aml"])
+        client = build_client(Transport(ok(payload)), Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.error, "inconsistent_clean")
+
+    def test_as_of_milliseconds_is_converted(self):
+        clock = Clock()
+        payload = make_payload()
+        payload["as_of"] = int(clock.value * 1000) - 65_000  # قبل 65 ثانية
+        client = build_client(Transport(ok(payload)), clock)
+        verdict = client.check(VALID)
+        self.assertIn("قبل 1 د", verdict.format_line(now=int(clock.value)))
+        self.assertEqual(verdict.as_of, int(clock.value) - 65)
+
+    def test_no_secret_in_verdict(self):
+        client = build_client(Transport(ok(make_payload())), Clock())
+        verdict = client.check(VALID)
+        blob = json.dumps(verdict.as_dict(), ensure_ascii=False) + verdict.format_line() + verdict.format_block()
+        self.assertNotIn("s3cret-value", blob)
+
+    def test_401_then_circuit_opens(self):
+        transport = Transport(http(401))
+        client = build_client(transport, Clock())
+        for _ in range(3):
+            self.assertEqual(client.check(VALID).error, "unauthorized")
+        calls = len(transport.calls)
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.error, "circuit_open")
+        self.assertEqual(len(transport.calls), calls, "circuit must stop network calls")
+        self.assertIn("معطّلة مؤقتاً", verdict.format_line())
+
+    def test_circuit_recovers_after_cooldown(self):
+        clock = Clock()
+        transport = Transport(http(401), http(401), http(401), ok(make_payload()))
+        client = build_client(transport, clock)
+        for _ in range(3):
+            client.check(VALID)
+        self.assertEqual(client.check(VALID).error, "circuit_open")
+        clock.advance(601)
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "clean")
+        self.assertTrue(verdict.is_clean)
+
+    def test_timeout_uses_stale_cache_and_never_claims_clean(self):
+        clock = Clock()
+        transport = Transport(ok(make_payload()), timeout())
+        client = build_client(transport, clock)
+        first = client.check(VALID)
+        self.assertEqual(first.verdict, "clean")
+
+        clock.advance(301)  # انتهى TTL لكن داخل نافذة البيانات القديمة
+        stale = client.check(VALID)
+        self.assertTrue(stale.stale)
+        self.assertEqual(stale.verdict, "clean")
+        self.assertFalse(stale.is_clean, "بيانات قديمة لا تُعد تحققاً")
+        self.assertIn("بيانات قديمة", stale.format_line())
+
+    def test_timeout_without_cache_is_unknown(self):
+        client = build_client(Transport(timeout()), Clock())
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "unknown")
+        self.assertIn(verdict.error, {"network_error", "timeout"})
+        self.assertIn("لا تُعتبر آمنة", verdict.format_line())
+
+    def test_stale_expires(self):
+        clock = Clock()
+        transport = Transport(ok(make_payload()), timeout())
+        client = build_client(transport, clock)
+        client.check(VALID)
+        clock.advance(4000)  # أبعد من stale_ttl
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "unknown")
+        self.assertFalse(verdict.stale)
+
+    def test_429_falls_back_to_stale(self):
+        clock = Clock()
+        transport = Transport(ok(make_payload()), http(429))
+        client = build_client(transport, clock)
+        client.check(VALID)
+        clock.advance(301)
+        verdict = client.check(VALID)
+        self.assertTrue(verdict.stale)
+        self.assertFalse(verdict.is_clean)
+
+    def test_rejected_response_does_not_open_circuit(self):
+        bad = make_payload()
+        bad.pop("schema")
+        transport = Transport(ok(bad), ok(bad), ok(bad), ok(make_payload()))
+        client = build_client(transport, Clock())
+        for _ in range(3):
+            self.assertEqual(client.check(VALID).error, "schema_mismatch")
+        verdict = client.check(VALID)
+        self.assertEqual(verdict.verdict, "clean", "الخدمة تعمل؛ الرد السيئ لا يجب أن يفتح الدائرة")
+
+    def test_cache_avoids_second_request(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock())
+        client.check(VALID)
+        client.check(VALID)
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_refresh_bypasses_cache(self):
+        transport = Transport(ok(make_payload()), ok(make_payload()))
+        client = build_client(transport, Clock())
+        client.check(VALID)
+        client.check(VALID, refresh=True)
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_request_uses_bearer_and_scope(self):
+        transport = Transport(ok(make_payload()))
+        client = build_client(transport, Clock())
+        client.check(VALID)
+        call = transport.calls[0]
+        self.assertIn("address=", call["url"])
+        self.assertEqual(call["headers"]["authorization"], "Bearer s3cret-value")
+        self.assertLessEqual(call["timeout"], 2.0)
+
+    def test_http_scheme_rejected_by_default(self):
+        client = build_client(
+            Transport(ok(make_payload())), Clock(), url="http://verify.example.test/api/verify"
         )
-        if self.exc is not None:
-            raise self.exc
-        return self.resp
+        self.assertEqual(client.check(VALID).error, "not_configured")
 
 
-def with_http(fake):
-    """Context-manager-ish helper: swap tv.requests.get, always restore."""
-    orig = tv.requests.get
-
-    def _swap(fn):
-        tv.requests.get = fn
-
-    _swap(fake.get)
-    return orig
-
-
-def restore(orig):
-    tv.requests.get = orig
-
-
-def set_env(**kw):
-    for k in (
-        "TON_VERIFY_ENABLED",
-        "TON_VERIFY_URL",
-        "TON_VERIFY_SECRET",
-        "TON_VERIFY_WALLET",
-        "TON_VERIFY_WALLETS",
-    ):
-        os.environ.pop(k, None)
-    for k, v in kw.items():
-        os.environ[k] = v
-
-
-WALLET = "EQDVeLPpX51gUp-42otm3l0cqUkBsNHEt5Cbuy53CA3pkH76"
-WALLET2 = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs"
-
-# =============================================================================
-print("== 1) disabled by default: no HTTP, clear Arabic message ==")
-set_env()
-check("is_enabled False", tv.is_enabled() is False)
-fake = FakeHTTP(resp=FakeResp(payload={}))
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-check("check().enabled False", res["enabled"] is False)
-check("no results", res["results"] == [])
-check("no HTTP call", len(fake.calls) == 0, fake.calls)
-msg = tv.format_report(res)
-check("message says غير مفعّل", "غير مفعّل" in msg, msg)
-check("no absolute verdict when disabled", "بريء" not in msg and "سليم" not in msg)
-
-# =============================================================================
-print("== 2) enabled but missing URL / wallet → config error, no HTTP ==")
-set_env(TON_VERIFY_ENABLED="1")
-fake = FakeHTTP()
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-check("error names TON_VERIFY_URL", res["error"] is not None and "TON_VERIFY_URL" in res["error"], res["error"])
-check("no HTTP without URL", len(fake.calls) == 0)
-check("format shows the error", "تعذر فحص المحفظة" in tv.format_report(res))
-
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://verify.example/api")
-fake = FakeHTTP()
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-check("error names TON_VERIFY_WALLET", res["error"] is not None and "TON_VERIFY_WALLET" in res["error"], res["error"])
-check("still no HTTP without wallet", len(fake.calls) == 0)
-
-# =============================================================================
-print("== 3) success: clean + trusted AML source → qualified clean verdict ==")
-set_env(
-    TON_VERIFY_ENABLED="true",
-    TON_VERIFY_URL="https://verify.example/api",
-    TON_VERIFY_SECRET="s3cr3t-token",
-    TON_VERIFY_WALLET=WALLET,
-)
-fake = FakeHTTP(
-    resp=FakeResp(
-        payload={
-            "wallet": WALLET,
-            "verdict": "clean",
-            "source": "tonzero-aml",
-            "trusted": True,
-            "risk_score": 3,
-            "details": "no exposure found",
-        }
-    )
-)
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-r = res["results"][0]
-check("ok", r["ok"] is True)
-check("verdict clean", r["verdict"] == "clean", r["verdict"])
-check("trusted", r["trusted"] is True)
-check("source kept", r["source"] == "tonzero-aml")
-check("one HTTP call", len(fake.calls) == 1)
-check("bearer header set", fake.calls[0]["headers"].get("Authorization") == "Bearer s3cr3t-token")
-check("wallet as query param", fake.calls[0]["params"] == {"wallet": WALLET})
-msg = tv.format_report(res)
-check("qualified clean shown", "سليم — حسب مصدر AML موثوق" in msg, msg)
-check("source shown", "tonzero-aml" in msg)
-check("score shown", "درجة المخاطر: 3" in msg)
-check("secret NEVER in report", "s3cr3t-token" not in msg)
-
-# =============================================================================
-print("== 4) clean but UNTRUSTED source → no acquittal wording ==")
-set_env(
-    TON_VERIFY_ENABLED="1",
-    TON_VERIFY_URL="https://verify.example/api",
-    TON_VERIFY_WALLET=WALLET,
-)
-fake = FakeHTTP(
-    resp=FakeResp(payload={"verdict": "clean", "source": "some-random-index"})
-)
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-msg = tv.format_report(res)
-check("no 'بريء' anywhere", "بريء" not in msg, msg)
-check("no 'آمن تمامًا'", "آمن تمامًا" not in msg, msg)
-check("explicitly not an acquittal", "ليس حكم براءة" in msg, msg)
-check("untrusted source still shown", "some-random-index" in msg)
-check("verdict recorded clean", res["results"][0]["verdict"] == "clean")
-check("but trusted flag False", res["results"][0]["trusted"] is False)
-
-# =============================================================================
-print("== 5) clean with NO source → conservative wording ==")
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-fake = FakeHTTP(resp=FakeResp(payload={"verdict": "ok"}))
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-msg = tv.format_report(res)
-check("says no trusted AML source", "لا يوجد مصدر AML موثوق" in msg, msg)
-check("still not an acquittal", "ليس حكم براءة" in msg and "بريء" not in msg)
-
-# =============================================================================
-print("== 6) risk verdict → warning + source + score ==")
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-fake = FakeHTTP(
-    resp=FakeResp(
-        payload={
-            "verdict": "suspicious",
-            "provider": "chainalysis",
-            "risk_score": 77,
-            "reason": "mixer exposure",
-        }
-    )
-)
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-r = res["results"][0]
-check("verdict normalized to risk", r["verdict"] == "risk", r["verdict"])
-msg = tv.format_report(res)
-check("risk wording", "إشارات مخاطر" in msg, msg)
-check("alias provider → source", "chainalysis" in msg)
-check("score 77", "77" in msg)
-check("details shown", "mixer exposure" in msg)
-
-# =============================================================================
-print("== 7) timeout / HTTP 500 / bad JSON → never raises, verdict unknown ==")
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-
-fake = FakeHTTP(exc=requests.exceptions.Timeout("slow"))
-orig = with_http(fake)
-r = tv.verify_wallet(WALLET)
-restore(orig)
-check("timeout → no raise", r["verdict"] == "unknown")
-check("timeout error mentions مهلة", "مهلة" in (r["error"] or ""), r["error"])
-
-fake = FakeHTTP(resp=FakeResp(status=500, text="oops"))
-orig = with_http(fake)
-r = tv.verify_wallet(WALLET)
-restore(orig)
-check("HTTP 500 → no raise", r["verdict"] == "unknown")
-check("error names HTTP 500", "HTTP 500" in (r["error"] or ""), r["error"])
-check("http_status recorded", r["http_status"] == 500)
-
-fake = FakeHTTP(resp=FakeResp(payload=ValueError("no json"), text="<html>"))
-orig = with_http(fake)
-r = tv.verify_wallet(WALLET)
-restore(orig)
-check("bad JSON → no raise", r["verdict"] == "unknown")
-check("error names JSON", "JSON" in (r["error"] or ""), r["error"])
-
-# =============================================================================
-print("== 8) exception matrix → verify_wallet/check never raise ==")
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-boom = [
-    ConnectionError("net"),
-    ValueError("bad"),
-    RuntimeError("boom"),
-    TypeError("t"),
-    AttributeError("a"),
-    OSError("os"),
-    KeyError("k"),
-]
-raised = []
-for exc in boom:
-    fake = FakeHTTP(exc=exc)
-    orig = with_http(fake)
-    try:
-        r = tv.verify_wallet(WALLET)
-        if r["verdict"] != "unknown" or not r["error"]:
-            raised.append(f"bad-result:{type(exc).__name__}")
-    except Exception as e:  # noqa: BLE001
-        raised.append(f"raised:{type(exc).__name__}:{e}")
-    restore(orig)
-    try:
-        res = tv.check()  # config-level path too
-        if not isinstance(res, dict):
-            raised.append("check-not-dict")
-    except Exception as e:  # noqa: BLE001
-        raised.append(f"check-raised:{type(e).__name__}")
-check("matrix never raised", not raised, raised)
-
-# =============================================================================
-print("== 9) TON_VERIFY_WALLET + TON_VERIFY_WALLETS combined, unique, capped ==")
-set_env(
-    TON_VERIFY_ENABLED="1",
-    TON_VERIFY_URL="https://v.example/x?w={wallet}",
-    TON_VERIFY_WALLET=WALLET,
-    TON_VERIFY_WALLETS=f"{WALLET}, {WALLET2}, {WALLET}",  # dup + spaces
-)
-fake = FakeHTTP(resp=FakeResp(payload={"verdict": "clean", "source": "tonzero", "trusted": True}))
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-check("two unique wallets", res["wallets"] == [WALLET, WALLET2], res["wallets"])
-check("two results", len(res["results"]) == 2)
-check(
-    "{wallet} substituted",
-    fake.calls[0]["url"] == f"https://v.example/x?w={WALLET}",
-    fake.calls[0]["url"],
-)
-check("no params when placeholder used", fake.calls[0]["params"] is None)
-
-many = ",".join(f"EQ{'A' * 40}{i}" for i in range(15))
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLETS=many)
-res = tv.check()
-check("wallet list capped at 10", len(res["wallets"]) == 10, len(res["wallets"]))
-
-# =============================================================================
-print("== 10) bot wiring: import, /verify handler, help text ==")
-check("bot imported the module", getattr(bot_module, "_tonverify", None) is tv)
-handlers = getattr(bot_module.bot, "message_handlers", [])
-verify_cmds = [
-    h for h in handlers
-    if h.get("filters", {}).get("commands") and "verify" in h["filters"]["commands"]
-]
-check("/verify command registered", len(verify_cmds) == 1, len(verify_cmds))
-help_txt = bot_module._help_text()
-check("help lists /verify", "/verify" in help_txt)
-
-# =============================================================================
-print("== 11) _tonverify_tick: isolation + risk-transition alert ==")
-sent = []
-orig_send = bot_module.send_telegram
-bot_module.send_telegram = lambda msg, chat_id=None: sent.append(msg) or True
-orig_tv = bot_module._tonverify
-try:
-    # (a) module missing → instant no-op
-    bot_module._tonverify = None
-    bot_module._tv_state["last_ts"] = 0.0
-    bot_module._tonverify_tick()
-    check("missing module → no alert", sent == [])
-
-    # (b) disabled → no-op, no HTTP
-    bot_module._tonverify = tv
-    set_env()  # TON_VERIFY_ENABLED unset
-    bot_module._tv_state["last_ts"] = 0.0
-    bot_module._tonverify_tick()
-    check("disabled → no alert", sent == [])
-
-    # (c) stub whose check() RAISES → swallowed, no alert, no crash
-    class BoomStub:
-        @staticmethod
-        def is_enabled():
-            return True
-
-        @staticmethod
-        def check():
-            raise RuntimeError("service exploded")
-
-        @staticmethod
-        def format_report(res):
-            return "never"
-
-    bot_module._tonverify = BoomStub()
-    bot_module._tv_state["last_ts"] = 0.0
-    try:
-        bot_module._tonverify_tick()
-        crashed = False
-    except Exception:  # noqa: BLE001
-        crashed = True
-    check("raising stub swallowed", crashed is False)
-    check("raising stub → no alert", sent == [])
-
-    # (d) risk transition → exactly one alert
-    set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-    fake = FakeHTTP(
-        resp=FakeResp(payload={"verdict": "risk", "source": "chainalysis", "risk_score": 90})
-    )
-    orig = with_http(fake)
-    bot_module._tonverify = tv
-    bot_module._tv_state["last_ts"] = 0.0
-    bot_module._tv_state["risk_wallets"] = set()
-    bot_module._tonverify_tick()
-    restore(orig)
-    check("risk transition → 1 alert", len(sent) == 1, sent)
-    if sent:
-        check("alert names verdict", "إشارات مخاطر" in sent[0], sent[0])
-        check("alert shows wallet", WALLET in sent[0])
-
-    # (e) still risk on next run → NO repeat alert
-    fake = FakeHTTP(
-        resp=FakeResp(payload={"verdict": "risk", "source": "chainalysis", "risk_score": 90})
-    )
-    orig = with_http(fake)
-    bot_module._tv_state["last_ts"] = 0.0  # bypass interval for the test
-    bot_module._tonverify_tick()
-    restore(orig)
-    check("persistent risk → no repeat alert", len(sent) == 1, sent)
-
-    # (f) recovery then new risk → alert re-armed
-    fake = FakeHTTP(resp=FakeResp(payload={"verdict": "clean", "trusted": True, "source": "tonzero"}))
-    orig = with_http(fake)
-    bot_module._tv_state["last_ts"] = 0.0
-    bot_module._tonverify_tick()
-    restore(orig)
-    fake = FakeHTTP(resp=FakeResp(payload={"verdict": "risk", "source": "chainalysis"}))
-    orig = with_http(fake)
-    bot_module._tv_state["last_ts"] = 0.0
-    bot_module._tonverify_tick()
-    restore(orig)
-    check("re-armed after recovery", len(sent) == 2, len(sent))
-
-    # (g) interval guard: within TONVERIFY_INTERVAL_SEC → no HTTP
-    set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-    fake = FakeHTTP(resp=FakeResp(payload={"verdict": "clean"}))
-    orig = with_http(fake)
-    bot_module._tv_state["last_ts"] = time.time()  # just ran
-    bot_module._tonverify_tick()
-    restore(orig)
-    check("interval guard blocks HTTP", len(fake.calls) == 0, fake.calls)
-finally:
-    bot_module.send_telegram = orig_send
-    bot_module._tonverify = orig_tv
-    bot_module._tv_state["last_ts"] = 0.0
-    bot_module._tv_state["risk_wallets"] = set()
-
-# =============================================================================
-print("== 12) formatting: tags balanced, wallet escaped, never raises ==")
-set_env(TON_VERIFY_ENABLED="1", TON_VERIFY_URL="https://v.example/x", TON_VERIFY_WALLET=WALLET)
-fake = FakeHTTP(
-    resp=FakeResp(payload={"verdict": "clean", "source": "x<script>", "details": "a<b>c"})
-)
-orig = with_http(fake)
-res = tv.check()
-restore(orig)
-msg = tv.format_report(res)
-check("<script> escaped", "<script>" not in msg and "&lt;script&gt;" in msg, msg)
-check("details escaped", "a<b>c" not in msg and "a&lt;b&gt;c" in msg, msg)
-check("code tags balanced", msg.count("<code>") == msg.count("</code>"), msg)
-try:
-    tv.format_report(None)
-    tv.format_report({})
-    tv.format_report({"enabled": True, "results": [None, {}]})
-    never = True
-except Exception:  # noqa: BLE001
-    never = False
-check("format_report never raises on junk", never)
-
-# =============================================================================
-print()
-if failures:
-    print(f"FAILED: {len(failures)} -> {failures}")
-    sys.exit(1)
-print("TONZERO_VERIFY TESTS PASSED ✅")
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -134,3 +134,20 @@ curl "https://api.telegram.org/bot${TOKEN}/getWebhookInfo"
 - دوال المراقبة المستمرة (`monitoring_loop`) **لا تعمل على Vercel** عمداً (بيئة serverless
   قصيرة العمر) — اختبار وظائف المراقبة عبر الأوامر (`/levels`، التنبيهات تُحاكى عبر
   `check_token`) أو على HF مباشرة.
+
+## نقطة `/api/verify` (api/verify.js) — العقد الرسمي tonverify/v1
+
+الخدمة **م adopts رسمياً** من TON-Meme-Trader (`integrations/ton_bot`) —
+ليست stub بعد. التفاصيل الكاملة في `WALLET_VERIFY.md`.
+
+- **الطرق:** GET/POST · `?address=<TON>&scope=wallet` (أو جسم JSON) ·
+  ترويسة `Authorization: Bearer <VERIFY_SHARED_SECRET>`.
+- **إلزامي:** بلا `VERIFY_SHARED_SECRET` تُعيد **503** (`verify_not_configured`).
+- **الرد:** `{ok, schema:"tonverify/v1", scope, address, verdict, confidence,
+  missing, coverage, checks[{id,status,source{name,url,fetched_at},detail}],
+  facts, as_of, cache}` — الأحكام: `clean|caution|high_risk|unknown`.
+- **المصادر:** TEP-64 محلي + `tonapi.io` (حساب/scam/jetton) + خانة AML
+  (غير مهيأة ⇒ `clean` مستحيل افتراضيًا `VERIFY_REQUIRE_AML=true`).
+- **عزل `/api/*`:** `vercel.json` الجذري بلا SPA rewrites؛ وأي rewrite مستقبلي
+  يجب أن يستثني `/api/` صراحةً: `{"source": "/((?!api/).*)", ...}`.
+- **الاختبارات:** `node tests/verify.test.mjs` (25، بلا شبكة).

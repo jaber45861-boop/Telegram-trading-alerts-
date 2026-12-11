@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.sqlite
+*.sqlite3
+webapp/data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+!*.env.example
+playwright-report/
+test-results/
+.vite/
+*.log
+.DS_Store
+coverage/

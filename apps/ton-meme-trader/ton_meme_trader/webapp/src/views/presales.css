@@ -1,0 +1,292 @@
+/* صفحة الإدراجات والبيع المسبق: بطاقات حية بشارات حالة وعدّاد إدراج. */
+
+.presale-risk-banner {
+  display: flex;
+  gap: 0.85rem;
+  align-items: flex-start;
+  padding: 0.95rem 1.1rem;
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.12), rgba(251, 191, 36, 0.03));
+}
+
+.presale-risk-banner strong { font-size: 0.92rem; color: #f7d48a; }
+.presale-risk-banner p { margin-top: 0.2rem; color: var(--text-soft); font-size: 0.84rem; max-width: 92ch; }
+
+.presale-risk-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: var(--warn);
+  font-size: 1rem;
+}
+
+.presale-filters { flex-wrap: wrap; }
+.chip-count { opacity: 0.7; font-size: 0.72rem; margin-inline-start: 0.2rem; }
+
+.presale-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.9rem;
+}
+
+.presale-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text-soft);
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+
+.presale-source.is-failed {
+  color: #ffb4b4;
+  border-color: rgba(255, 107, 107, 0.35);
+  background: rgba(255, 107, 107, 0.1);
+}
+
+.presale-source-note {
+  flex: 1 0 100%;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.presale-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 1rem;
+}
+
+.presale-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  padding: 1.05rem 1.1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(20, 29, 43, 0.95), rgba(11, 17, 27, 0.95));
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.presale-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+
+.presale-card.is-skeleton { gap: 0.6rem; min-height: 210px; }
+.presale-card.is-skeleton .skeleton { width: 100%; }
+.presale-card.is-skeleton .skeleton:nth-child(2) { width: 70%; }
+.presale-card.is-skeleton .skeleton:nth-child(3) { width: 90%; }
+.presale-card.is-skeleton .skeleton:nth-child(4) { width: 55%; }
+
+.presale-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.presale-identity { display: flex; gap: 0.65rem; min-width: 0; }
+
+.presale-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #5fd0ff, #0ea5e9);
+  color: #06202e;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  overflow: hidden;
+}
+
+.presale-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: var(--surface-2);
+}
+
+.presale-titles { min-width: 0; }
+
+.presale-symbol {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-weight: 700;
+  font-size: 0.98rem;
+  line-height: 1.3;
+}
+
+.presale-name {
+  margin-top: 0.1rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presale-platform {
+  padding: 0.04rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text-soft);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.presale-sample {
+  padding: 0.04rem 0.4rem;
+  border-radius: 999px;
+  border: 1px dashed rgba(251, 191, 36, 0.45);
+  color: var(--warn);
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.presale-status {
+  flex: 0 0 auto;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.presale-status.is-presale {
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--warn);
+}
+
+.presale-status.is-upcoming {
+  background: var(--accent-soft);
+  border-color: rgba(53, 182, 245, 0.35);
+  color: #7cd3ff;
+}
+
+.presale-status.is-launched {
+  background: rgba(47, 209, 139, 0.14);
+  border-color: rgba(47, 209, 139, 0.35);
+  color: var(--up);
+}
+
+.presale-status.is-recent {
+  background: var(--surface-3);
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.presale-progress { display: flex; flex-direction: column; gap: 0.3rem; }
+
+.presale-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.presale-progress-head strong { color: var(--warn); font-size: 0.86rem; }
+
+.presale-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+
+.presale-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #fbbf24, #f59e0b);
+}
+
+.presale-progress-foot { color: var(--muted); font-size: 0.74rem; }
+
+.presale-countdown {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid rgba(53, 182, 245, 0.22);
+  border-radius: var(--radius-sm);
+  background: rgba(53, 182, 245, 0.08);
+}
+
+.presale-countdown-label { font-size: 0.76rem; color: var(--text-soft); }
+.presale-countdown-value { font-size: 0.95rem; letter-spacing: 0.04em; color: #bfe8ff; }
+
+.presale-countdown.is-past {
+  border-color: rgba(47, 209, 139, 0.28);
+  background: rgba(47, 209, 139, 0.08);
+}
+
+.presale-countdown.is-past .presale-countdown-value { color: var(--up); }
+
+.presale-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem 0.75rem;
+  margin: 0;
+}
+
+.presale-metrics dt { color: var(--muted); font-size: 0.72rem; }
+.presale-metrics dd { margin: 0.1rem 0 0; font-size: 0.9rem; font-weight: 700; }
+
+.presale-contract { grid-column: 1 / -1; }
+.presale-contract-row { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+
+.presale-warning {
+  padding: 0.42rem 0.6rem;
+  border: 1px dashed rgba(251, 191, 36, 0.28);
+  border-radius: var(--radius-sm);
+  background: rgba(251, 191, 36, 0.07);
+  color: #f0cd8a;
+  font-size: 0.75rem;
+}
+
+.presale-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: auto;
+}
+
+.presale-link {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-soft);
+  font-size: 0.76rem;
+}
+
+.presale-link:hover { border-color: var(--border-strong); color: var(--accent); }
+
+@media (max-width: 640px) {
+  .presale-grid { grid-template-columns: 1fr; }
+  .presale-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .presale-card { padding: 0.95rem; }
+}

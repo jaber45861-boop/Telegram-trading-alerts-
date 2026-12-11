@@ -5,6 +5,10 @@
     "api/webhook.py": {
       "memory": 1024,
       "maxDuration": 30
+    },
+    "api/verify.js": {
+      "memory": 512,
+      "maxDuration": 10
     }
   }
 }

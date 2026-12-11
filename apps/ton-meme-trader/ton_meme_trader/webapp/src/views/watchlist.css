@@ -1,0 +1,164 @@
+/* قائمة المتابعة: شريط إعدادات الإشعارات، شارات التريند، وحقول الأهداف. */
+
+.watch-alert-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  border-color: rgba(53, 182, 245, 0.24);
+  background: linear-gradient(160deg, rgba(20, 34, 51, 0.95), rgba(11, 17, 27, 0.95));
+}
+
+.watch-alert-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.8rem;
+  flex-wrap: wrap;
+}
+
+.watch-alert-head strong { font-size: 0.98rem; }
+
+.watch-alert-head p {
+  margin-top: 0.25rem;
+  color: var(--text-soft);
+  font-size: 0.82rem;
+  max-width: 86ch;
+}
+
+.watch-alert-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.watch-sensitivity {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.watch-sensitivity > span {
+  color: var(--muted);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.watch-sensitivity .chips { gap: 0.3rem; }
+
+.watch-interval {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.watch-interval select {
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 0.3rem 0.4rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.watch-alert-note {
+  color: var(--muted);
+  font-size: 0.76rem;
+  line-height: 1.6;
+}
+
+.tag.is-error {
+  color: #ffb4b4;
+  border-color: rgba(255, 107, 107, 0.4);
+  background: rgba(255, 107, 107, 0.1);
+}
+
+.watch-table { min-width: 900px; }
+
+.watch-trend {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 62px;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.watch-trend.is-up {
+  color: var(--up);
+  border-color: rgba(47, 209, 139, 0.38);
+  background: rgba(47, 209, 139, 0.12);
+}
+
+.watch-trend.is-down {
+  color: var(--down);
+  border-color: rgba(255, 107, 107, 0.38);
+  background: rgba(255, 107, 107, 0.12);
+}
+
+.watch-targets {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.35rem;
+}
+
+.watch-target {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.watch-target span {
+  color: var(--muted);
+  font-size: 0.68rem;
+  white-space: nowrap;
+}
+
+.watch-target input {
+  width: 92px;
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  text-align: center;
+  direction: ltr;
+  padding: 0.28rem 0.4rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(7, 10, 17, 0.55);
+  color: var(--text);
+}
+
+.watch-target input::placeholder { color: #4f6076; }
+
+.watch-target input:focus {
+  outline: none;
+  border-color: rgba(53, 182, 245, 0.55);
+  box-shadow: 0 0 0 2px rgba(53, 182, 245, 0.12);
+}
+
+.watch-target-save {
+  margin-bottom: 1px;
+  color: var(--accent);
+}
+
+.watch-target-save:hover {
+  color: #bfe8ff;
+  border-color: rgba(53, 182, 245, 0.4);
+}
+
+@media (max-width: 760px) {
+  .watch-alert-controls { align-items: stretch; }
+  .watch-interval { margin-inline-start: auto; }
+  .watch-target input { width: 78px; }
+}

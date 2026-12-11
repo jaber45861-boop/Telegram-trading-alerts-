@@ -1,0 +1,11 @@
+{
+  "installCommand": "cd ton_meme_trader/webapp && npm install",
+  "buildCommand": "cd ton_meme_trader/webapp && npm run build",
+  "outputDirectory": "ton_meme_trader/webapp/dist",
+  "rewrites": [
+    {
+      "source": "/ton_zero/:path*",
+      "destination": "http://fr-one.enzonic.com:25528/ton_zero/:path*"
+    }
+  ]
+}

@@ -27,3 +27,13 @@ Thumbs.db
 
 # State files (optional - uncomment to ignore)
 # state.json
+
+# Audit scratch (never commit)
+_audit/
+
+# App runtime data
+apps/**/data/
+
+# Node (any depth)
+node_modules/
+dist/

@@ -1,0 +1,31 @@
+# إعدادات النشر على Netlify عند استيراد المستودع من GitHub.
+# كود التطبيق في ton_meme_trader/webapp ويُبنى بـ Vite إلى ton_meme_trader/webapp/dist.
+
+[build]
+  base = "ton_meme_trader/webapp"
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # عنوان خدمة TON ZERO وقت البناء (إعداد عام، ليس سراً — لا مفاتيح هنا أبداً).
+  #
+  # مسار على نفس أصل الموقع، فيبقى الطلب على https://market-tasks.com ولا يحتاج
+  # CORS ولا يمنعه المتصفح (mixed content). الوكيل أدناه يوصله بالخدمة.
+  #
+  # البديل المفضل عندما يوفّر Enzonic HTTPS للمنفذ: اجعل القيمة عنواناً مطلقاً
+  # https://… واحذف قسم [[redirects]] بالكامل — عندها يتصل المتصفح بالخدمة مباشرة
+  # عبر CORS المضبوط في TON_ZERO_ALLOWED_ORIGINS على الخادم.
+  VITE_TON_ZERO_API = "/tz-api"
+
+# وكيل من نفس الأصل إلى محرك TON ZERO على Enzonic.
+# المتصفح يرى https://market-tasks.com/tz-api/... فقط؛ الطلب إلى http يتم من
+# خوادم Netlify. لا يغيّر هذا أي تحقق على الخادم: CORS وCSRF والمصادقة تبقى كما هي،
+# والكوكي (HttpOnly + tz_csrf) يصدرها المحرك وتُخزَّن لأصل الموقع.
+#
+# ملاحظة: إن منع Netlify الوكيل إلى http، استخدم عنوان HTTPS للمحرك بدلاً منه.
+[[redirects]]
+  from = "/tz-api/*"
+  to = "http://fr-one.enzonic.com:25528/:splat"
+  status = 200
+  force = true

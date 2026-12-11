@@ -1,0 +1,18 @@
+Fix the TonConnect manifest error in `ton_meme_trader/webapp`:
+1. Ensure `ton_meme_trader/webapp/public/tonconnect-manifest.json` exists and contains valid JSON with `"url": "https://ton-meme-trader-41jx.vercel.app"`, `"name": "TON Meme Trader"`, and `"iconUrl": "https://ton-meme-trader-41jx.vercel.app/vite.svg"`.
+2. Ensure `ton_meme_trader/webapp/vercel.json` allows direct access to `/tonconnect-manifest.json` before the SPA rewrite and includes CORS headers (`Access-Control-Allow-Origin: *`).
+3. Commit and push to `main`.
+
+# Keep the image context small and free of local state.
+.git
+.gitignore
+ton_zero_data
+TON_ZERO_MVP.zip
+ton_meme_trader/webapp/node_modules
+ton_meme_trader/webapp/dist
+__pycache__
+
+*.pyc
+.pytest_cache
+*.wc
+diff_helpers.patch

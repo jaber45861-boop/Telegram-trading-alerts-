@@ -1,0 +1,689 @@
+/* صفحات المصادقة المستقلة — تعتمد رموز التصميم الحالية ولا تغيّر بقية الواجهة. */
+
+.auth-page {
+  display: flex;
+  justify-content: center;
+  padding: 1.6rem 0 3rem;
+}
+
+.auth-card {
+  width: min(100%, 480px);
+  padding: 1.6rem 1.5rem 1.4rem;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 6px);
+  background:
+    radial-gradient(520px 260px at 100% -10%, rgba(53, 182, 245, 0.14), transparent 70%),
+    linear-gradient(180deg, var(--surface-2), var(--surface));
+  box-shadow: var(--shadow);
+}
+
+.auth-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-bottom: 1.15rem;
+}
+
+.auth-head h1 {
+  font-size: clamp(1.35rem, 1.1rem + 1vw, 1.7rem);
+}
+
+.auth-head .lede {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 0.92rem;
+}
+
+/* ------------------------------- الحقول --------------------------------- */
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.auth-field label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.auth-field input {
+  width: 100%;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95rem;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.auth-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.auth-field input[aria-invalid="true"] {
+  border-color: var(--down);
+}
+
+.auth-password {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.auth-password input {
+  padding-inline-end: 2.7rem;
+}
+
+.auth-reveal {
+  position: absolute;
+  inset-inline-end: 0.35rem;
+  width: 2rem;
+  height: 2rem;
+  font-size: 0.95rem;
+  opacity: 0.75;
+}
+
+.auth-reveal:hover {
+  opacity: 1;
+}
+
+.auth-field-error {
+  min-height: 1.05rem;
+  font-size: 0.76rem;
+  font-style: normal;
+  color: var(--down);
+}
+
+.auth-strength {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-top: 0.1rem;
+}
+
+.auth-strength-bar {
+  display: block;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.auth-strength-bar i {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: var(--down);
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.auth-strength[data-score="1"] .auth-strength-bar i { width: 30%; background: var(--down); }
+.auth-strength[data-score="2"] .auth-strength-bar i { width: 55%; background: var(--warn); }
+.auth-strength[data-score="3"] .auth-strength-bar i { width: 78%; background: var(--accent); }
+.auth-strength[data-score="4"] .auth-strength-bar i { width: 100%; background: var(--up); }
+
+.auth-strength-label {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.auth-form-error {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid rgba(255, 107, 107, 0.35);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 107, 107, 0.08);
+  color: #ffc9c9;
+  font-size: 0.83rem;
+}
+
+.auth-submit {
+  width: 100%;
+  justify-content: center;
+  margin-top: 0.15rem;
+}
+
+/* -------------------------------- Google -------------------------------- */
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin: 1.1rem 0 0.9rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.auth-google {
+  display: flex;
+  justify-content: center;
+  min-height: 40px;
+}
+
+.auth-google iframe {
+  max-width: 100%;
+}
+
+.auth-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-align: center;
+}
+
+.auth-alt {
+  margin: 1.1rem 0 0.4rem;
+  text-align: center;
+  font-size: 0.86rem;
+  color: var(--text-soft);
+}
+
+.auth-alt a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.auth-alt a:hover {
+  text-decoration: underline;
+}
+
+.auth-legal {
+  margin: 0.5rem 0 0;
+  text-align: center;
+  line-height: 1.6;
+}
+
+@media (max-width: 560px) {
+  .auth-page {
+    padding: 0.9rem 0 2rem;
+  }
+
+  .auth-card {
+    padding: 1.25rem 1rem 1.1rem;
+    border-radius: var(--radius);
+  }
+}
+
+/* -------------------------------- الحساب ---------------------------------- */
+
+.account-page .auth-card {
+  max-width: 640px;
+}
+
+.account-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+}
+
+.account-wallet {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.account-wallet-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.account-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.account-wallet-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.wallet-network.is-wrong {
+  color: var(--warn);
+}
+
+.account-balances {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.account-ton {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.account-loading {
+  display: flex;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.account-jettons-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.account-jettons-table th,
+.account-jettons-table td {
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  text-align: start;
+}
+
+.account-jettons-table th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+}
+
+.account-jettons-table td .verified-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin-inline-start: 0.4rem;
+  border-radius: 50%;
+  background: var(--up);
+  color: var(--bg);
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+.account-jettons-table td .mono.tiny.muted {
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+
+.account-actions {
+  margin-top: 0.5rem;
+}
+
+.account-actions .btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.btn-danger {
+  --btn-bg: var(--down);
+  --btn-bg-hover: #e04a4a;
+  --btn-text: #fff;
+}
+
+.verified-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin-inline-start: 0.4rem;
+  border-radius: 50%;
+  background: var(--up);
+  color: var(--bg);
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+@media (max-width: 560px) {
+  .account-page .auth-card {
+    padding: 1.25rem 1rem 1.1rem;
+  }
+  
+  .account-jettons-table th,
+  .account-jettons-table td {
+    padding: 0.5rem 0.5rem;
+  }
+}
+
+/* ========================= Tonkeeper-style Account Layout ========================= */
+
+.account-header {
+  text-align: center;
+  padding: 1.25rem 0.5rem 0.75rem;
+}
+
+.account-total-usd {
+  font-size: clamp(2.2rem, 5vw, 3rem);
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Pro Display", "Inter", system-ui, sans-serif;
+}
+
+.account-subtitle {
+  margin-top: 0.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--text-soft);
+  min-height: 1.4rem;
+}
+
+.wallet-address-copy {
+  font-family: "SF Mono", "Fira Code", monospace;
+  cursor: pointer;
+  padding: 0.15rem 0.5rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  transition: background 0.15s, border-color 0.15s;
+  user-select: none;
+}
+
+.wallet-address-copy:hover {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+}
+
+.copy-toast {
+  font-size: 0.7rem;
+  color: var(--up);
+  animation: fadeInOut 1.5s ease forwards;
+}
+
+@keyframes fadeInOut {
+  0% { opacity: 0; transform: translateY(4px); }
+  15% { opacity: 1; transform: translateY(0); }
+  85% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-4px); }
+}
+
+/* Tokens Card */
+.tokens-card {
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.tokens-card-title {
+  margin: 0;
+  padding: 0.85rem 1rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-3);
+}
+
+.token-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.token-row:last-child {
+  border-bottom: none;
+}
+
+.token-left {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.token-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--surface-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.token-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+}
+
+.token-icon.fallback {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 0.9rem;
+  color: var(--text);
+  background: linear-gradient(135deg, var(--accent), var(--accent-soft));
+}
+
+.token-icon.gram-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.token-info {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.token-symbol {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.token-symbol .verified-dot {
+  color: var(--up);
+  font-size: 0.6rem;
+  vertical-align: super;
+  margin-inline-start: 0.2rem;
+}
+
+.token-price-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.15rem;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.token-unit-price {
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Mono", "Fira Code", monospace;
+}
+
+.token-change {
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Mono", "Fira Code", monospace;
+  font-weight: 600;
+  font-size: 0.75rem;
+}
+
+.token-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.15rem;
+  flex-shrink: 0;
+  min-width: 90px;
+  white-space: nowrap;
+}
+
+.token-balance {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Mono", "Fira Code", monospace;
+}
+
+.token-value {
+  font-size: 0.8rem;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Mono", "Fira Code", monospace;
+}
+
+/* Other Assets (collapsible) */
+.other-assets {
+  border-top: 1px solid var(--border);
+}
+
+.other-assets summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-soft);
+  background: var(--surface-3);
+  list-style: none;
+  user-select: none;
+}
+
+.other-assets summary::-webkit-details-marker {
+  display: none;
+}
+
+.other-assets summary::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-inline-end: 2px solid currentColor;
+  border-block-end: 2px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.2s ease;
+  margin-inline-end: 0.5rem;
+  flex-shrink: 0;
+}
+
+.other-assets[open] summary::before {
+  transform: rotate(-135deg);
+}
+
+.other-assets[open] .token-list {
+  border-top: 1px solid var(--border);
+}
+
+.other-assets:not([open]) .token-list {
+  display: none;
+}
+
+/* Account Build */
+.account-build {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.7rem;
+  color: var(--muted);
+  text-align: center;
+  font-family: "SF Mono", "Fira Code", monospace;
+}
+
+/* Loading & Error */
+.account-loading {
+  display: flex;
+  justify-content: center;
+  padding: 2rem;
+  color: var(--muted);
+}
+
+/* Mobile adjustments */
+@media (max-width: 560px) {
+  .account-total-usd {
+    font-size: 2rem;
+  }
+  
+  .token-row {
+    padding: 0.75rem 0.85rem;
+    gap: 0.75rem;
+  }
+  
+  .token-icon,
+  .token-icon.fallback,
+  .token-icon.gram-icon {
+    width: 36px;
+    height: 36px;
+  }
+  
+  .token-symbol {
+    font-size: 0.9rem;
+  }
+  
+  .token-balance {
+    font-size: 0.85rem;
+  }
+  
+  .token-value {
+    font-size: 0.75rem;
+  }
+  
+  .token-right {
+    min-width: 75px;
+  }
+}

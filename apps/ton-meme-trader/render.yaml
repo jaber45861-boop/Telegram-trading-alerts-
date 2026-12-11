@@ -1,0 +1,44 @@
+# Render Blueprint for the TON ZERO paper-only API (staging).
+# No secret values live here: sync:false variables are entered in the Render
+# dashboard when the Blueprint is created.
+#
+# Branch is the staging branch on purpose; do not point production at it until
+# staging passes and the owner approves.
+services:
+  - type: web
+    name: ton-zero-api-staging
+    runtime: python
+    plan: starter
+    region: frankfurt
+    branch: feature/ton-zero-agent
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 -m ton_zero.api.strategy_server
+    # Readiness, not liveness: Render must hold traffic when the database is
+    # unhealthy instead of keeping a half-broken instance in rotation.
+    healthCheckPath: /api/v1/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: TON_ZERO_ENV
+        value: production
+      - key: TON_ZERO_HOST
+        value: 0.0.0.0
+      # Render injects PORT; the service reads it before its own default.
+      - key: TON_ZERO_DB
+        value: /var/data/ton_zero.sqlite3
+      - key: TON_ZERO_ALLOWED_ORIGINS
+        value: https://market-tasks.com,https://ton-meme-trader.netlify.app
+      # Explicit even though production already defaults to closed.
+      - key: TON_ZERO_SIGNUP
+        value: closed
+      # Required, at least 32 characters; set it in the dashboard prompt.
+      - key: TON_ZERO_SESSION_SECRET
+        sync: false
+      # Optional public value; leave blank to disable Google sign-in.
+      - key: TON_ZERO_GOOGLE_CLIENT_ID
+        sync: false
+    disk:
+      name: ton-zero-data
+      mountPath: /var/data
+      sizeGB: 1
