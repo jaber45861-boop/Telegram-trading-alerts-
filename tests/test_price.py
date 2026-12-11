@@ -64,6 +64,11 @@ class Resp:
     def json(self):
         return self._data or {}
 
+    @property
+    def text(self):
+        # used by _dex_get_json for the short non-200 body excerpt
+        return str(self._data) if self._data is not None else ""
+
 
 # per-endpoint behaviour, reset per scenario
 GECKO = {}    # "token" / "pools" -> (status, payload)
@@ -113,8 +118,9 @@ def reset(gecko=None, tonapi=None, ston=None, dedust=None):
     GETS.clear()
     # module-level DEX caches must not leak between scenarios
     bot_module._STON_POOLS_CACHE.update(ts=0.0, data=None)
+    bot_module._DEDUST_POOLS_CACHE.update(ts=0.0, data=None)
     bot_module._TON_USD_CACHE.update(ts=0.0, price=None)
-    bot_module._HOLDERS_CACHE.clear()
+    bot_module._JETTON_INFO_CACHE.clear()
 
 
 VICX = "EQDVeLPpX51gUp-42otm3l0cqUkBsNHEt5Cbuy53CA3pkH76"   # default token contract

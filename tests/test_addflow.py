@@ -307,6 +307,13 @@ check("random text invalid", not bot_module._is_valid_ton_address("hello"))
 check("empty invalid", not bot_module._is_valid_ton_address(""))
 check("short EQ invalid", not bot_module._is_valid_ton_address("EQshort"))
 check("too long invalid", not bot_module._is_valid_ton_address("A" * 49))
+# TEP-64 checksum (strengthened validator): corrupt48-char EQ must be rejected
+check("corrupt EQ (bad checksum) rejected",
+      not bot_module._is_valid_ton_address(
+          "EQATcUc96sSGSCmsadSvUKdGwM1BMKS-HKCWGpK60xZGg1Bp"))
+check("real VICX EQ accepted",
+      bot_module._is_valid_ton_address(
+          "EQDVeLPpX51gUp-42otm3l0cqUkBsNHEt5Cbuy53CA3pkH76"))
 
 print()
 if failures:

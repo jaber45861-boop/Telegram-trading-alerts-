@@ -67,6 +67,11 @@ class Resp:
     def json(self):
         return self._data or {}
 
+    @property
+    def text(self):
+        # used by _dex_get_json for the short non-200 body excerpt
+        return str(self._data) if self._data is not None else ""
+
 
 GECKO = {}
 TONAPI = {}
@@ -114,8 +119,9 @@ def reset(gecko=None, tonapi=None, ston=None, dedust=None):
     DEDUST.clear(); DEDUST.update(dedust or {})
     GETS.clear()
     bot_module._STON_POOLS_CACHE.update(ts=0.0, data=None)
+    bot_module._DEDUST_POOLS_CACHE.update(ts=0.0, data=None)
     bot_module._TON_USD_CACHE.update(ts=0.0, price=None)
-    bot_module._HOLDERS_CACHE.clear()
+    bot_module._JETTON_INFO_CACHE.clear()
 
 
 TOK = "EQDVeLPpX51gUp-42otm3l0cqUkBsNHEt5Cbuy53CA3pkH76"
@@ -455,6 +461,91 @@ try:
 finally:
     bot_module.requests.post = orig_post
     os.environ.pop("ALERT_SITE_WEBHOOK_URL", None)
+
+# =============================================================================
+print("== 15) STON /v1/assets HTTP 400 → price derived from by_market pool reserves ==")
+TON_ZERO = bot_module.TON_ZERO_ADDRESS
+reset(ston={"asset": (400, {"error": "asset not found"}),
+            "pools": (200, {"pool_list": [
+                {"address": "SP9", "token0_address": TOK, "token1_address": TON_ZERO,
+                 "reserve0": "1000000000000", "reserve1": "3400000000",
+                 "lp_total_supply_usd": "50000", "deprecated": False},
+            ]})},
+      tonapi={"jetton": (200, {"holders_count": 77, "decimals": 9}),
+              "rates": TON_RATES})
+m = bot_module.fetch_dex_market(TOK, "SELL")
+check("asset-400 does not kill STON", m["best"]["platform"] == "STON.fi", m["best"])
+check("reserve-derived price (3.4 TON × $3.4 / 1000 tok)",
+      m["best"] and abs(m["best"]["price"] - 0.01156) < 1e-9, m.get("best"))
+check("counter + liquidity from by_market pool",
+      m["best"]["counter"] == TON_ZERO and m["liquidity_usd"] == 50000, m)
+check("swap link normalizes native TON to literal TON",
+      m["best"]["swap_url"] == f"https://app.ston.fi/swap?ft={TOK}&tt=TON",
+      m["best"]["swap_url"])
+check("LOG: asset fallback noted", has_log(logging.INFO, "falling back to pools by_market"), "")
+
+# =============================================================================
+print("== 16) both DEXes down → trusted GeckoTerminal/TonAPI fallback keeps the price ==")
+reset(gecko={"token": (404, {}), "pools": (404, {})},
+      tonapi={"jetton": (404, {}),
+              "rates": (200, {"rates": {TOK: {"prices": {"USD": 0.0042}}}})})
+ctx = bot_module._get_trade_context({"name": "VICX", "contract": TOK}, side="SELL")
+check("fallback price adopted", ctx["price"] is not None
+      and abs(ctx["price"] - 0.0042) < 1e-12, ctx)
+check("note marks trusted fallback", "احتياطي" in (ctx["note"] or ""), ctx["note"])
+check("platform = fallback", ctx["platform"] == "fallback", ctx["platform"])
+check("LOG: fallback recorded",
+      has_log(logging.INFO, "Trade price fallback OK for VICX"), "")
+
+# =============================================================================
+print("== 17) corrupt address (bad TEP-64 checksum) → clear error, zero API calls ==")
+FISH_BAD = "EQATcUc96sSGSCmsadSvUKdGwM1BMKS-HKCWGpK60xZGg1Bp"
+check("validator rejects corrupt EQ", not bot_module._is_valid_ton_address(FISH_BAD))
+check("validator accepts real VICX", bot_module._is_valid_ton_address(TOK))
+check("validator accepts raw hex", bot_module._is_valid_ton_address("ab" * 32))
+reset()
+GETS.clear()
+ctx = bot_module._get_trade_context({"name": "FISH", "contract": FISH_BAD})
+check("ctx error names the checksum problem", "checksum" in (ctx["note"] or ""), ctx["note"])
+check("no API calls burned on corrupt address", len(GETS) == 0, GETS)
+m = bot_module.fetch_dex_market(FISH_BAD, "BUY")
+check("fetch_dex fast reason", m["reason"] == "invalid address checksum", m)
+check("LOG: checksum warning", has_log(logging.WARNING, "Invalid TON address checksum"), "")
+del GETS[:]
+
+# =============================================================================
+print("== 18) DeDust metadata:null → decimals from TonAPI (never misprice) ==")
+null_pool = (200, [{
+    "address": "DP9",
+    "assets": [
+        {"type": "jetton", "address": TOK, "metadata": None},
+        {"type": "jetton", "address": USDT,
+         "metadata": {"symbol": "USDt", "decimals": 6}},
+    ],
+    "reserves": ["1000000000000", "4200000"],   # 1000 tok @9dec, 4.2 USDT
+}])
+reset(dedust={"pools": null_pool},
+      tonapi={"jetton": (200, {"decimals": 9, "holders_count": 44})})
+m = bot_module.fetch_dex_market(TOK, "SELL")
+check("priced via TonAPI decimals", m["best"]["platform"] == "DeDust"
+      and abs(m["best"]["price"] - 0.0042) < 1e-12, m.get("best"))
+reset(dedust={"pools": null_pool}, tonapi={"jetton": (404, {})})
+m = bot_module.fetch_dex_market(TOK, "SELL")
+check("unknown decimals → pool skipped (no bogus price)", m["best"] is None, m)
+
+# =============================================================================
+print("== 19) non-200 DEX responses log a short body excerpt ==")
+reset(ston={"asset": (400, {"error": "invalid asset address"})})
+bot_module.fetch_dex_market(TOK, "BUY")
+check("body= excerpt in log", has_log(logging.INFO, "body=")
+      and has_log(logging.INFO, "invalid asset address"), "")
+
+# =============================================================================
+print("== 20) native TON (EQ-zero) normalized to literal TON in both swap URLs ==")
+u = bot_module._build_swap_url("STON.fi", TOK, TON_ZERO, "SELL")
+check("STON sell link", u == f"https://app.ston.fi/swap?ft={TOK}&tt=TON", u)
+u = bot_module._build_swap_url("DeDust", TOK, TON_ZERO, "BUY")
+check("DeDust buy link", u == f"https://dedust.io/swap/TON/{TOK}", u)
 
 print()
 if failures:
