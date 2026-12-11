@@ -29,6 +29,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# --- tonzero_verify: linked-wallet safety check (isolated, optional) --------
+# The module is OPTIONAL at runtime: if tonzero_verify.py was not uploaded
+# next to bot.py we simply disable the feature and keep running — an import
+# failure must never take the bot down. The module itself never raises and
+# reads TON_VERIFY_* env vars at call time.
+try:
+    import tonzero_verify as _tonverify
+except Exception as _tv_exc:  # pragma: no cover — defensive by design
+    _tonverify = None
+    logger.warning(
+        "tonzero_verify unavailable (%s) — linked-wallet checks disabled",
+        type(_tv_exc).__name__,
+    )
+
 # Initialize bot and per-user state
 bot = TeleBot(BOT_TOKEN, parse_mode='HTML')
 
@@ -392,6 +406,55 @@ def check_token(token: dict):
         # ✅ Critical: do NOT re-raise - continue to next token
 
 
+# --- tonzero_verify: periodic background check (fully isolated) -------------
+# Runs at most once every TONVERIFY_INTERVAL_SEC seconds, swallows EVERY
+# exception, and only ever emits ONE alert when a wallet transitions INTO
+# the risk verdict (re-armed after it leaves that state). Disabled module /
+# disabled env / misconfig → instant no-op, loop unaffected.
+TONVERIFY_INTERVAL_SEC = 900  # background re-check every 15 minutes
+_tv_state = {"last_ts": 0.0, "risk_wallets": set()}
+
+
+def _tonverify_tick():
+    """Background linked-wallet check — isolated from token monitoring.
+
+    Hard guarantees: never raises, never blocks longer than the short
+    tonzero_verify timeout, never sends anything unless a wallet moves
+    into the `risk` verdict.
+    """
+    if _tonverify is None:
+        return
+    try:
+        if not _tonverify.is_enabled():
+            return
+        now = time.time()
+        if now - _tv_state["last_ts"] < TONVERIFY_INTERVAL_SEC:
+            return
+        _tv_state["last_ts"] = now  # set BEFORE the call: a down service is retried in 15 min, not every loop
+        res = _tonverify.check()
+        results = (res or {}).get("results") or []
+        risk_now = {r.get("wallet") for r in results if r.get("verdict") == "risk"}
+        prev = _tv_state["risk_wallets"]
+        new_risk = risk_now - prev
+        _tv_state["risk_wallets"] = risk_now
+        if new_risk:
+            fresh = [r for r in results if r.get("wallet") in new_risk]
+            logger.warning(
+                "tonzero_verify: risk verdict for %s",
+                ", ".join(sorted(str(w) for w in new_risk)),
+            )
+            send_telegram(
+                "🛡 <b>تنبيه فحص المحفظة المرتبطة</b>\n"
+                + _tonverify.format_report(
+                    {"enabled": True, "results": fresh, "error": None}
+                )
+            )
+        else:
+            logger.info("tonzero_verify: background check ok (%d wallet(s))", len(results))
+    except Exception as e:  # noqa: BLE001 — monitoring must survive anything
+        logger.warning("tonzero_verify background check skipped: %s", type(e).__name__)
+
+
 def monitoring_loop():
     """Main monitoring loop running in background thread."""
     logger.info("Monitoring loop started")
@@ -406,6 +469,12 @@ def monitoring_loop():
                     # ✅ Continue to next token - do not stop the loop
         except Exception as e:
             logger.error(f"Error in monitoring loop: {e}")
+        # Linked-wallet safety check: own try/except (and the module never
+        # raises) — a failure here can never stop token monitoring/alerts.
+        try:
+            _tonverify_tick()
+        except Exception as e:  # noqa: BLE001 — belt and suspenders
+            logger.warning("tonverify tick error (ignored): %s", type(e).__name__)
         time.sleep(CHECK_INTERVAL)
 
 
@@ -659,6 +728,7 @@ def _help_text() -> str:
         f"/sell [الاسم] [السعر] - تسجيل بيع وتفعيل تراجع تكيفي\n"
         f"/levels [الاسم] - عرض المستويات والحالة النشطة\n"
         f"/resetlevels [الاسم] - مسح حالة المستويات/آخر صفقة\n\n"
+        f"/verify - فحص سلامة/حالة المحفظة المرتبطة (tonzero_verify)\n"
         f"<b>مثال:</b>\n"
         f"<code>/add MYTOKEN EQ... 0.001 5.0</code>\n"
         f"<code>/setref MYTOKEN 0.00100</code>"
@@ -964,6 +1034,37 @@ def handle_resetlevels(message: types.Message):
         st.pop(key, None)
     save_state(monitoring_state)
     _reply(message, f"🧹 تم مسح مستويات/حالة آخر صفقة لـ <b>{html.escape(canonical)}</b>.", MAIN_KEYBOARD)
+
+
+@bot.message_handler(commands=['verify'])
+@_safe_handler
+def handle_verify(message: types.Message):
+    """Live safety/status check of the linked wallet(s) via tonzero_verify.
+
+    Fully isolated: module missing, feature disabled, timeout, bad config or
+    any unexpected error → a clear Arabic reply, never a crash (the _safe_handler
+    wrapper is a second net on top of the inner try/except).
+    """
+    if not is_authorized(message):
+        return
+    if _tonverify is None:
+        _reply(
+            message,
+            "⚠️ وحدة فحص المحفظة (tonzero_verify) غير مثبتة مع هذا النشر — "
+            "ارفع الملف <code>tonzero_verify.py</code> بجانب <code>bot.py</code> ثم أعد المحاولة.",
+            MAIN_KEYBOARD,
+        )
+        return
+    try:
+        res = _tonverify.check()
+        _reply(message, _tonverify.format_report(res), MAIN_KEYBOARD)
+    except Exception:  # noqa: BLE001 — user always gets an answer
+        logger.exception("/verify failed")
+        _reply(
+            message,
+            "❌ تعذر إكمال فحص المحفظة — تحقق من إعدادات <code>TON_VERIFY_*</code> وأعد المحاولة.",
+            MAIN_KEYBOARD,
+        )
 
 
 # --- Reply-keyboard buttons ---
