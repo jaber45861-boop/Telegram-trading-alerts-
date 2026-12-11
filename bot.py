@@ -2071,7 +2071,13 @@ def format_holder_risk_summary(holder_summary) -> str:
 
 
 def build_levels_compact(token, state, price) -> str:
-    """Compact view of the active levels (HTML-safe numbers only)."""
+    """Compact view of the active levels (HTML-safe numbers only).
+
+    One item per LINE: long one-line ` | ` chains of Arabic text + numbers +
+    arrows get scrambled by Telegram's RTL bidi algorithm (tiers ran into each
+    other and stray glyphs appeared next to the `%`). Each tier now renders on
+    its own clean line.
+    """
     state = state or {}
     parts = []
     side = state.get("last_trade_side")
@@ -2089,7 +2095,7 @@ def build_levels_compact(token, state, price) -> str:
                 continue
             mark = "✅" if tier.get("done") else "⏳"
             parts.append(
-                f"{mark} {_safe_float(tier.get('pct')):g}%→<code>{_safe_float(tier.get('price'))}</code>"
+                f"{mark} {_safe_float(tier.get('pct')):g}% → <code>{_safe_float(tier.get('price'))}</code>"
             )
     peak = _safe_float(state.get("peak_price"))
     if peak > 0:
@@ -2111,7 +2117,7 @@ def build_levels_compact(token, state, price) -> str:
             parts.append(f"👥 {int(holders):,}")
     except (TypeError, ValueError):
         pass
-    return " | ".join(parts) if parts else "— لا توجد مستويات محددة —"
+    return "\n".join(parts) if parts else "— لا توجد مستويات محددة —"
 
 
 # ============ Tiered levels / trade state ============
