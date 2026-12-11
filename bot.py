@@ -1,6 +1,7 @@
 import os
 import time
 import json
+import base64
 import threading
 import requests
 import logging
@@ -238,6 +239,13 @@ def check_token(token: dict):
     if not contract:
         logger.warning(f"check_token: {name} has no contract, skipping")
         return
+    if not _ton_checksum_ok(str(contract)):
+        # Corrupt stored contract (bad TEP-64 checksum) — every API answers
+        # HTTP 400 for it. Log a clear diagnosis instead of repeated 400 noise.
+        logger.warning(
+            "Invalid TON address checksum for %s (contract=%s) — cannot fetch price; "
+            "re-add the token with the correct contract address", name, contract)
+        return
 
     now = int(time.time())
     state = monitoring_state.setdefault(name, {
@@ -457,16 +465,42 @@ def _get_trade_context(token: dict, side: str = None, arg_price: str = None) -> 
     if not contract:
         out["note"] = "❌ لا يوجد عقد مرتبط بهذه العملة — أضف العقد أولاً."
         return out
+    if not _ton_checksum_ok(contract):
+        logger.warning(
+            "Invalid TON address checksum for %s (contract=%s) — rejected before any API call",
+            token.get("name"), contract,
+        )
+        out["note"] = ("❌ عنوان العقد غير صالح (checksum غير صحيح — عنوان محرف أو ناقص). "
+                       "انسخ العقد الصحيح من المحفظة/المستكشف وأعد إضافته.")
+        return out
     market = fetch_dex_market(contract, side)
     out["market"] = market
     best = market.get("best")
     if not best:
+        # ✅ Trusted fallback: the GeckoTerminal/TonAPI chain — never lose a
+        # price that IS available just because a DEX endpoint failed/400ed.
+        pool_info = _safe_get_pool_info(contract)
+        fprice = None
+        if pool_info:
+            if pool_info.get("priceUsd") is not None:
+                fprice = float(pool_info["priceUsd"])
+            elif pool_info.get("price") is not None:
+                fprice = _safe_float(pool_info["price"])
+        if fprice and fprice > 0:
+            source = str(pool_info.get("price_source") or "GeckoTerminal/TonAPI")
+            out["price"] = fprice
+            out["platform"] = "fallback"
+            out["note"] = f"سعر احتياطي موثوق ({source}) — بلا سعر من STON.fi/DeDust"
+            logger.info("Trade price fallback OK for %s via %s: %s",
+                        token.get("name"), source, fprice)
+            return out
         logger.warning(
             "Trade price unavailable for %s (contract=%s) — platforms=%s reason=%s",
             token.get("name"), contract, list((market.get("platforms") or {}).keys()),
             market.get("reason"),
         )
-        out["note"] = "❌ تعذر جلب السعر من STON.fi/DeDust — تحقق من العقد أو انعدام السيولة وأعد المحاولة."
+        out["note"] = ("❌ تعذر جلب السعر من STON.fi/DeDust ومن المصدر الاحتياطي — "
+                       "تحقق من العقد أو انعدام السيولة وأعد المحاولة.")
         return out
     out["price"] = float(best["price"])
     out["platform"] = best.get("platform")
@@ -1433,23 +1467,32 @@ def _safe_fetch_holder_summary(contract: str) -> dict:
 STON_API_BASE = "https://api.ston.fi"
 DEDUST_API_BASE = "https://api.dedust.io"
 TON_NATIVE_ID = "TON"  # native TON id used literally by BOTH swap URLs
+# Native TON as it appears inside STON/DeDust pool asset lists (EQ-zero address).
+TON_ZERO_ADDRESS = "EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c"
 USDT_TON_CONTRACT = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs"
 # Configurable liquidity-pull (rug) threshold: drop % vs last stored reading.
 LIQUIDITY_PULL_PCT = float(os.getenv("LIQUIDITY_PULL_PCT") or 45.0)
 # Cross-platform sanity: prices apart by more than this ratio → higher one is absurd.
 DEX_PRICE_OUTLIER_RATIO = 100.0
 _STON_POOLS_CACHE = {"ts": 0.0, "data": None}
+_DEDUST_POOLS_CACHE = {"ts": 0.0, "data": None}
 _TON_USD_CACHE = {"ts": 0.0, "price": None}
-_HOLDERS_CACHE = {}
+_JETTON_INFO_CACHE = {}   # contract -> (ts, {holders_count, decimals, symbol})
 _DEX_CACHE_TTL = 300.0
 
 
 def _dex_get_json(url: str, timeout: float = 6.0):
-    """GET + .json() for DEX APIs — never raises, logs status only."""
+    """GET + .json() for DEX APIs — never raises. Non-200 logs status + a SHORT
+    body excerpt (response shape only, no secrets) for field diagnosis."""
     try:
         resp = requests.get(url, timeout=timeout)
         if resp.status_code != 200:
-            logger.info("DEX/TONAPI HTTP %s for %s", resp.status_code, url.split("?")[0])
+            try:
+                body = " ".join(str(resp.text or "")[:160].split())
+            except Exception:
+                body = ""
+            logger.info("DEX/TONAPI HTTP %s for %s body=%s",
+                        resp.status_code, url.split("?")[0], body)
             return None
         return resp.json()
     except Exception as e:
@@ -1468,7 +1511,7 @@ def _fmt_usd(v) -> str:
 
 
 def _ston_pools_cached():
-    """GET /v1/pools (list) with a short TTL cache — never raises (None = unknown)."""
+    """GET /v1/pools (full list) with a short TTL cache — never raises (None = unknown)."""
     now = time.time()
     if _STON_POOLS_CACHE["data"] is not None and now - _STON_POOLS_CACHE["ts"] < _DEX_CACHE_TTL:
         return _STON_POOLS_CACHE["data"]
@@ -1479,6 +1522,33 @@ def _ston_pools_cached():
         _STON_POOLS_CACHE["ts"] = now
         return pools
     return None  # unknown this round (previous cache kept if any)
+
+
+def _ston_pair_pools(contract: str):
+    """Pools of `contract` vs TON and vs USDT via the lightweight by_market
+    endpoint (small responses — the full /v1/pools list is multi-MB).
+
+    Returns a list (possibly empty = authoritative "no TON/USDT pair") or
+    None when the pair lookups themselves failed (network) so the caller can
+    fall back to the full cached list.
+    """
+    seen, out, any_ok = set(), [], False
+    for counter in (TON_ZERO_ADDRESS, USDT_TON_CONTRACT):
+        data = _dex_get_json(f"{STON_API_BASE}/v1/pools/by_market/{contract}/{counter}")
+        if isinstance(data, dict):
+            any_ok = True
+            for p in data.get("pool_list") or []:
+                if isinstance(p, dict) and p.get("address") not in seen:
+                    seen.add(p.get("address"))
+                    out.append(p)
+    if any_ok:
+        return out
+    pools = _ston_pools_cached()
+    if isinstance(pools, list):
+        return [p for p in pools
+                if isinstance(p, dict)
+                and contract in (p.get("token0_address"), p.get("token1_address"))]
+    return None
 
 
 def _fetch_ton_usd():
@@ -1495,26 +1565,52 @@ def _fetch_ton_usd():
     return price
 
 
-def _fetch_holders_count(contract: str):
-    """Holders count from TonAPI /v2/jettons/{contract} — best effort, never raises."""
+def _fetch_jetton_info(contract: str) -> dict:
+    """TonAPI /v2/jettons/{contract} → {holders_count, decimals, symbol}.
+
+    One cached call serves holders + decimals (for reserve-based pricing).
+    Keyless, best effort, never raises — {} when unavailable.
+    """
     if not contract:
-        return None
+        return {}
     now = time.time()
-    hit = _HOLDERS_CACHE.get(contract)
+    hit = _JETTON_INFO_CACHE.get(contract)
     if hit and now - hit[0] < _DEX_CACHE_TTL:
         return hit[1]
-    val = None
+    info = {}
     data = _dex_get_json(f"{TONAPI_BASE_URL}/jettons/{contract}")
     if isinstance(data, dict):
-        raw = data.get("holders_count")
-        if raw is None and isinstance(data.get("jetton"), dict):
-            raw = data["jetton"].get("holders_count")
-        try:
-            val = int(raw) if raw is not None else None
-        except (TypeError, ValueError):
-            val = None
-    _HOLDERS_CACHE[contract] = (now, val)
-    return val
+        jetton = data.get("jetton") if isinstance(data.get("jetton"), dict) else {}
+        meta = {}
+        for cand in (jetton.get("metadata"), data.get("metadata")):
+            if isinstance(cand, dict):
+                meta = cand
+                break
+        for src in (data, jetton, meta):
+            if not isinstance(src, dict):
+                continue
+            if info.get("holders_count") is None and src.get("holders_count") is not None:
+                try:
+                    info["holders_count"] = int(src.get("holders_count"))
+                except (TypeError, ValueError):
+                    pass
+            if info.get("decimals") is None and src.get("decimals") is not None:
+                try:
+                    info["decimals"] = int(src.get("decimals"))
+                except (TypeError, ValueError):
+                    pass
+            if info.get("symbol") is None and src.get("symbol"):
+                info["symbol"] = str(src.get("symbol"))
+    _JETTON_INFO_CACHE[contract] = (now, info)
+    return info
+
+
+def _fetch_holders_count(contract: str):
+    """Holders count from TonAPI /v2/jettons/{contract} — best effort, never raises."""
+    try:
+        return _fetch_jetton_info(contract).get("holders_count")
+    except Exception:
+        return None
 
 
 def _build_swap_url(platform: str, token: str, counter: str, side: str = "SELL") -> str:
@@ -1522,41 +1618,94 @@ def _build_swap_url(platform: str, token: str, counter: str, side: str = "SELL")
 
     STON.fi: https://app.ston.fi/swap?ft=<pay>&tt=<receive>
     DeDust:  https://dedust.io/swap/<pay>/<receive>
-    Native TON is the literal id 'TON' on both.
+    Native TON is the literal id 'TON' on both (the EQ-zero pool address is
+    normalized to 'TON' — that is what both frontends document and accept).
     """
+    def _swap_id(addr: str) -> str:
+        return TON_NATIVE_ID if addr == TON_ZERO_ADDRESS else addr
+
     pay, recv = (counter, token) if str(side).upper() == "BUY" else (token, counter)
+    pay, recv = _swap_id(pay), _swap_id(recv)
     if platform == "STON.fi":
         return f"https://app.ston.fi/swap?ft={pay}&tt={recv}"
     return f"https://dedust.io/swap/{pay}/{recv}"
 
 
+def _ston_pool_price(pool: dict, contract: str, token_decimals):
+    """Reserve-based USD price from a single STON pool (counter = TON or USDT).
+
+    price = counter_value_usd / token_units — nano reserves → human units.
+    Returns None when the pool/counter/decimals can't be valued.
+    """
+    if not pool:
+        return None
+    try:
+        t0, t1 = pool.get("token0_address"), pool.get("token1_address")
+        if contract == t0:
+            t_idx, c_idx = 0, 1
+        elif contract == t1:
+            t_idx, c_idx = 1, 0
+        else:
+            return None
+        c_addr = t1 if t_idx == 0 else t0
+        # STON pools expose scalar reserve0/reserve1 (nano units) — not a
+        # DeDust-style reserves[] array.
+        reserves = [pool.get("reserve0"), pool.get("reserve1")]
+        if c_addr == TON_ZERO_ADDRESS:
+            c_dec, c_rate = 9, _fetch_ton_usd()
+        elif c_addr == USDT_TON_CONTRACT:
+            c_dec, c_rate = 6, 1.0
+        else:
+            return None  # exotic counter → cannot value in USD
+        if not c_rate or token_decimals is None:
+            return None
+        t_units = float(reserves[t_idx]) / (10 ** int(token_decimals))
+        c_units = float(reserves[c_idx]) / (10 ** c_dec)
+        if t_units <= 0 or c_units <= 0:
+            return None
+        return (c_units * c_rate) / t_units
+    except Exception:
+        return None
+
+
 def _fetch_ston_market(contract: str, side: str = "SELL") -> dict:
-    """STON.fi market: trusted USD price + summed live-pool liquidity + pair counter.
-    Excludes untrusted (blacklisted/fake/no-pools…) and dead (no live pools) tokens.
-    Never raises; {} when unusable."""
+    """STON.fi market — resilient request chain (never aborts on one endpoint):
+
+    1. GET /v1/assets/{contract} → trusted price + trust tags + decimals.
+       HTTP 400/404 here (unlisted asset) does NOT stop the flow.
+    2. GET /v1/pools/by_market/{contract}/{TON|USDT} → live pools for
+       liquidity, pair counter and reserve-based price derivation.
+    Excludes untrusted (blacklisted/fake/no-pools…) and dead (no live pools)
+    tokens. Never raises; {} when unusable.
+    """
     if not contract:
         return {}
+    asset = {}
     data = _dex_get_json(f"{STON_API_BASE}/v1/assets/{contract}")
-    if not isinstance(data, dict):
-        return {}
-    asset = data.get("asset") or {}
-    tags = {str(t) for t in (asset.get("tags") or [])}
-    bad_tags = {
-        "asset:blacklisted", "asset:suspicious", "asset:fake",
-        "asset:deprecated", "asset:no_pools", "asset:liquidity:no",
-    }
-    hits = sorted(tags & bad_tags)
-    if hits:
-        logger.info("STON.fi untrusted token %s tags=%s", contract[:12], hits)
-        return {}
+    if isinstance(data, dict):
+        asset = data.get("asset") or {}
+        tags = {str(t) for t in (asset.get("tags") or [])}
+        bad_tags = {
+            "asset:blacklisted", "asset:suspicious", "asset:fake",
+            "asset:deprecated", "asset:no_pools", "asset:liquidity:no",
+        }
+        hits = sorted(tags & bad_tags)
+        if hits:
+            logger.info("STON.fi untrusted token %s tags=%s", contract[:12], hits)
+            return {}
+    else:
+        logger.info("STON.fi /v1/assets unavailable for %s — falling back to pools by_market",
+                    contract[:12])
     price = _safe_float(asset.get("dex_price_usd"), None)
     if price is None:
         price = _safe_float(asset.get("third_party_price_usd"), None)
-    if price is None or price <= 0:
-        return {}
-    liquidity = None
-    counter = None
-    pools = _ston_pools_cached()
+    try:
+        decimals = int(asset.get("decimals")) if asset.get("decimals") is not None else None
+    except (TypeError, ValueError):
+        decimals = None
+
+    pools = _ston_pair_pools(contract)
+    mine = []
     if isinstance(pools, list):
         mine = [
             p for p in pools
@@ -1566,8 +1715,12 @@ def _fetch_ston_market(contract: str, side: str = "SELL") -> dict:
         if not mine:
             logger.info("STON.fi token %s has no live pools (dead/no liquidity)", contract[:12])
             return {}
+
+    liquidity = None
+    counter = None
+    best = None
+    if mine:
         total = 0.0
-        best = None
         best_tvl = -1.0
         for p in mine:
             tvl = _safe_float(p.get("lp_total_supply_usd"), 0.0) or 0.0
@@ -1581,15 +1734,44 @@ def _fetch_ston_market(contract: str, side: str = "SELL") -> dict:
             else:
                 counter = best.get("token0_address")
             counter = counter or TON_NATIVE_ID
+    elif pools is None:
+        # pair lookups AND full list all failed (network) — keep asset price
+        if price is None or price <= 0:
+            return {}
+
+    # No price from /v1/assets (400/404/0) → derive it from pool reserves.
+    if price is None or price <= 0:
+        if decimals is None:
+            decimals = _fetch_jetton_info(contract).get("decimals")
+        price = _ston_pool_price(best, contract, decimals)
+        if price is None or price <= 0:
+            logger.info("STON.fi price unavailable for %s (asset_data=%s pools=%s)",
+                        contract[:12], bool(asset), len(mine))
+            return {}
     return {
         "platform": "STON.fi",
         "price": price,
         "liquidity_usd": liquidity,
         "counter": counter or TON_NATIVE_ID,
         "symbol": asset.get("symbol"),
-        "decimals": asset.get("decimals"),
+        "decimals": decimals,
         "swap_url": _build_swap_url("STON.fi", contract, counter or TON_NATIVE_ID, side),
     }
+
+
+def _dedust_pools_cached():
+    """GET /v2/pools (full list) with a short TTL cache — the list is large,
+    so the monitoring loop must not re-download it per token per cycle.
+    Never raises; returns None when never fetched successfully."""
+    now = time.time()
+    if _DEDUST_POOLS_CACHE["data"] is not None and now - _DEDUST_POOLS_CACHE["ts"] < _DEX_CACHE_TTL:
+        return _DEDUST_POOLS_CACHE["data"]
+    data = _dex_get_json(f"{DEDUST_API_BASE}/v2/pools")
+    if isinstance(data, list):
+        _DEDUST_POOLS_CACHE["data"] = data
+        _DEDUST_POOLS_CACHE["ts"] = now
+        return data
+    return _DEDUST_POOLS_CACHE["data"]  # stale-if-any, else None
 
 
 def _fetch_dedust_market(contract: str, side: str = "SELL") -> dict:
@@ -1598,7 +1780,7 @@ def _fetch_dedust_market(contract: str, side: str = "SELL") -> dict:
     Never raises; {} when no valued pool exists."""
     if not contract:
         return {}
-    pools = _dex_get_json(f"{DEDUST_API_BASE}/v2/pools")
+    pools = _dedust_pools_cached()
     if not isinstance(pools, list):
         return {}
     ton_usd = None
@@ -1631,9 +1813,20 @@ def _fetch_dedust_market(contract: str, side: str = "SELL") -> dict:
             continue  # exotic counter we cannot value in USD → skip pool
         if not counter_price or counter_price <= 0:
             continue
+        # Counter decimals are known by definition: TON=9, USDt=6.
+        c_dec = 9 if ca.get("type") == "native" else 6
+        # Our token's decimals: pool metadata first — DeDust ships `metadata:null`
+        # for non-whitelisted jettons — then TonAPI metadata; skip if unknown
+        # (guessing 0 would misprice the token by 10^decimals).
+        t_meta = (ta.get("metadata") or {}).get("decimals")
+        if t_meta is None:
+            t_meta = _fetch_jetton_info(contract).get("decimals")
+        if t_meta is None:
+            logger.info("DeDust pool %s skipped for %s: token decimals unknown",
+                        str(p.get("address"))[:12], contract[:12])
+            continue
         try:
-            c_dec = int((ca.get("metadata") or {}).get("decimals") or 0)
-            t_dec = int((ta.get("metadata") or {}).get("decimals") or 0)
+            t_dec = int(t_meta)
             reserves = p.get("reserves") or []
             c_units = float(reserves[c]) / (10 ** c_dec)
             t_units = float(reserves[idx]) / (10 ** t_dec)
@@ -1670,6 +1863,13 @@ def fetch_dex_market(contract: str, side: str = "SELL") -> dict:
            "comparison": None, "reason": None, "side_ar": None}
     if not contract:
         out["reason"] = "no contract"
+        return out
+    if not _ton_checksum_ok(contract):
+        # Corrupt/truncated EQ… address — every API answers HTTP 400 for it,
+        # so fail fast with a clear reason instead of burning requests.
+        out["reason"] = "invalid address checksum"
+        logger.warning("Invalid TON address checksum for %s — skipping DEX queries",
+                       contract)
         return out
     for fetcher in (_fetch_ston_market, _fetch_dedust_market):
         try:
@@ -2188,11 +2388,47 @@ _TON_RAW_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")     # raw hex address
 _TON_USER_RE = re.compile(r"^[A-Za-z0-9_-]{48}$")      # user-friendly EQ/UQ/... base64url
 
 
+def _crc16_xmodem(data: bytes) -> int:
+    """CRC16-XMODEM (poly 0x1021, init 0) — the TEP-64 address checksum."""
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _ton_checksum_ok(text: str) -> bool:
+    """TEP-64 checksum verification for the user-friendly form.
+
+    Raw hex (0x…) has no embedded checksum → format-valid is enough.
+    Returns False for corrupt/truncated EQ… addresses (they are rejected by
+    STON.fi / TonAPI with HTTP 400, so catch them BEFORE any API call).
+    """
+    if not text:
+        return False
+    if _TON_RAW_RE.match(text):
+        return True
+    if not _TON_USER_RE.match(text):
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        if len(raw) != 36:
+            return False
+        return _crc16_xmodem(raw[0:34]) == int.from_bytes(raw[34:36], "big")
+    except Exception:
+        return False
+
+
 def _is_valid_ton_address(text: str) -> bool:
-    """Accept raw hex (0x + 64 hex chars) or user-friendly base64url (48 chars)."""
+    """Accept raw hex (0x + 64 hex chars) or user-friendly base64url (48 chars)
+    WITH a valid TEP-64 checksum (strengthened — corrupt addresses that used
+    to slip through format-only checks are rejected by every API with HTTP 400)."""
     if not text or len(text) > 200:
         return False
-    return bool(_TON_RAW_RE.match(text) or _TON_USER_RE.match(text))
+    if not (_TON_RAW_RE.match(text) or _TON_USER_RE.match(text)):
+        return False
+    return _ton_checksum_ok(text)
 
 
 def _fetch_token_preview(contract: str):
@@ -2238,6 +2474,18 @@ def handle_free_text(message: types.Message):
     if step == "add_contract":
         logger.info("Contract handler entered: chat=%s step=add_contract text=%.80r", chat_id, text)
         if not _is_valid_ton_address(text):
+            if _TON_USER_RE.match(text):
+                # 48 chars but checksum fails → corrupt/truncated address
+                logger.warning("Contract rejected (bad checksum): chat=%s text=%.80r", chat_id, text)
+                _reply(
+                    message,
+                    "❌ <b>checksum العنوان غير صحيح</b> — العنوان محرف أو ناقص (48 رمزاً لكن "
+                    "بصمة CRC لا تطابق).\n"
+                    "انسخ العقد <b>كاملاً</b> من المحفظة أو المستكشف (tonviewer/tonscan) وأعد الإرسال.\n"
+                    "أو اضغط 🔙 رجوع للقائمة.",
+                    BACK_KEYBOARD,
+                )
+                return
             logger.warning("Contract rejected (bad format): chat=%s text=%.80r", chat_id, text)
             _reply(
                 message,
