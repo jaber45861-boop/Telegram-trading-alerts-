@@ -33,8 +33,28 @@ export function normalizeRule(input) {
     lastCheckedAt: r.lastCheckedAt || null,
     lastTriggeredAt: r.lastTriggeredAt || null,
     lastDirection: r.lastDirection || null,
+    // Optional override: where the notification action "التوجه للتنفيذ"
+    // should send the user (their own execution/bot URL). https only.
+    executionUrl: r.executionUrl && /^https:\/\//i.test(String(r.executionUrl).trim())
+      ? String(r.executionUrl).trim()
+      : null,
     createdAt: r.createdAt || new Date().toISOString()
   }
+}
+
+/**
+ * Target execution URL for an alert:
+ *  - rule.executionUrl override (https only) wins;
+ *  - otherwise a STON.fi swap link pre-filled for the direction:
+ *      down (dip → buy)  : TON → token
+ *      up   (pump → exit): token → TON
+ */
+export function executionUrlFor(rule, direction) {
+  if (rule && rule.executionUrl && /^https:\/\//i.test(rule.executionUrl)) return rule.executionUrl
+  const contract = String((rule && rule.contractAddress) || '').trim()
+  if (!contract) return '/'
+  if (direction === 'down') return `https://app.ston.fi/swap?ft=TON&tt=${contract}`
+  return `https://app.ston.fi/swap?ft=${contract}&tt=TON`
 }
 
 function toNumOrNull(v) {
@@ -117,6 +137,8 @@ export function buildAlertEvent(rule, result, price) {
     price,
     baselinePrice: rule.baselinePrice,
     changePct: result.changePct != null ? round(result.changePct) : null,
+    // Target execution URL opened by the notification action.
+    url: executionUrlFor(rule, result.direction),
     triggeredAt: new Date().toISOString()
   }
 }

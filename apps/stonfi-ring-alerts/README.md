@@ -35,6 +35,7 @@ npm run dev               # تطوير محلي (الواجهة فقط؛ /api ي
 | `ADMIN_PIN` | رمز لإضافة/تعديل/حذف القواعد من الواجهة |
 | `CRON_SECRET` | يحمي `/api/check-alerts` (يضيفه Vercel Cron تلقائيًا) |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | مفاتيح Web Push |
+| `RING_ALERT_SECRET` | مشترك مع `RING_ALERT_SECRET` في ton-meme-trader — يحمي `/api/ring-ingest` (يُترك فارغًا لتعطيل الاستقبال) |
 
 توليد مفاتيح VAPID:
 
@@ -43,6 +44,16 @@ npx web-push generate-vapid-keys
 ```
 
 إذا لم تُضبط متغيرات التخزين، يعمل التطبيق بوضع **الذاكرة** (تظهر رسالة تحذير في الواجهة وتُفقد البيانات عند إعادة التشغيل).
+
+### استقبال تنبيهات ton-meme-trader (اختياري)
+
+وجّه `RING_ALERT_WEBHOOK` في مشروع ton-meme-trader إلى:
+
+```
+https://<your-ring-domain>/api/ring-ingest
+```
+
+مع تمرير نفس قيمة `RING_ALERT_SECRET` في المشروعين (ترويسة `x-ring-alert-secret`). رابط التنفيذ/التوقيع (`link`) يُحمَّل في حمولة الإشعار ويُفتح مباشرة من زر **«التوجه للتنفيذ»**.
 
 ## 4) النشر على Vercel
 
@@ -76,6 +87,11 @@ https://<your-app>.vercel.app/api/check-alerts?secret=<CRON_SECRET>
 1. اضبط مفاتيح VAPID.
 2. من الواجهة اضغط «تفعيل Web Push» واسمح بالإشعارات.
 
+الإشعار المُستقبَل مثبّت (`requireInteraction: true`) ويعيد الرنين عند كل تنبيه من نفس الوسوم (`renotify: true`)، ويحمل زرّين:
+
+- **التوجه للتنفيذ** — يوقف الرنين ويفتح رابط التنفيذ/التوقيع الموجود في حمولة التنبيه (روابط STON.fi أو رابط ton-meme-trader).
+- **إغلاق الرنين** — يوقف الرنين ويغلق الإشعار.
+
 ## 6) الاستخدام
 
 - **تبويب العملات والشروط:** ألصق عنوان العقد → «جلب السعر والرمز» → حدّد أعلى/أقل/صعود%/هبوط%/التهدئة → «حفظ» (يتطلب فتح الإدارة بـPIN).
@@ -85,7 +101,7 @@ https://<your-app>.vercel.app/api/check-alerts?secret=<CRON_SECRET>
 ## 7) الاختبارات والبناء
 
 ```bash
-npm test        # 19 اختبارًا: كشف الصعود/الهبوط، الأهداف، التهدئة، تحليل STON.fi
+npm test        # 33 اختبارًا: كشف الصعود/الهبوط، الأهداف، التهدئة، تحليل STON.fi، حمولة الإشعار، ring-ingest
 npm run build   # بناء الإنتاج إلى dist/
 npm run lint    # فحص صياغة الدوال
 ```

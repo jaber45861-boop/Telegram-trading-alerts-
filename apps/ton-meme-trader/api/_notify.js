@@ -74,7 +74,7 @@ async function dispatchNotification(event) {
             "content-type": "application/json",
             ...(ringSecret ? { "x-ring-alert-secret": ringSecret } : {}),
           },
-          body: JSON.stringify({ source: "ton-meme-trader", sentAt: new Date().toISOString(), type: normalized.type, message, ...normalized }),
+          body: JSON.stringify({ source: "ton-meme-trader", sentAt: new Date().toISOString(), type: normalized.type, message, url: normalized.link || "", ...normalized }),
           signal: controller.signal,
         });
         return { channel: "ring", ok: res.ok, status: res.status };
