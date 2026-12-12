@@ -33,6 +33,9 @@ _audit/
 
 # App runtime data
 apps/**/data/
+# ...but the webapp's curated source data is imported by the Vite build
+!apps/**/webapp/src/data/
+!apps/**/webapp/src/data/**
 
 # Node (any depth)
 node_modules/
