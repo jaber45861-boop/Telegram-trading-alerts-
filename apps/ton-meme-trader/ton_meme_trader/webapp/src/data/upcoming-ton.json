@@ -1,0 +1,26 @@
+{
+  "_doc": "القائمة المنسّقة للإدراجات القادمة والبيع المسبق — تُقرأ من src/lib/presales-api.js كـ curatedFeed.items. القائمة فارغة عمداً: العناصر التوضيحية (demo/sample) أُزيلت ولا يُدرج مشروع غير موثق بعناوين غير مُتحقَّق منها. أي عنصر جديد يجب أن يكون حقيقياً وبعنوان TON فعّال.",
+  "schema": {
+    "item": {
+      "id": "معرّف فريد",
+      "kind": "presale | upcoming | launched | recent (اختياري — يُشتق من launchAt إن غاب)",
+      "name": "اسم المشروع",
+      "symbol": "رمز العملة",
+      "address": "عنوان العقد TON (اختياري)",
+      "poolAddress": "عنوان المجمع (اختياري)",
+      "logo": "https://...",
+      "platform": "اسم المنصة",
+      "priceUsd": 0,
+      "fdvUsd": 0,
+      "liquidity": { "initialUsd": 0, "targetUsd": 0 },
+      "raise": { "currentTon": 0, "targetTon": 0 },
+      "launchAt": "ISO date أو epoch ms",
+      "launchInMinutes": 0,
+      "verified": false,
+      "liquidityLocked": false,
+      "note": "ملاحظة قصيرة",
+      "links": [{ "label": "الموقع", "url": "https://..." }]
+    }
+  },
+  "items": []
+}
